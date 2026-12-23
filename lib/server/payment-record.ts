@@ -33,6 +33,7 @@
 import { createHash } from 'node:crypto';
 
 import { isProductionRuntime } from './runtime-mode.ts';
+import { MAX_WALRUS_BLOB_ID_BYTES } from './sui-v2-builders.ts';
 
 /** Who started a payment and under what: the audit trail the sealed record always holds. */
 export type PaymentTrail = {
@@ -102,30 +103,42 @@ export function canonicalRecord(input: PaymentRecordInput): string {
   });
 }
 
+/** One sealed record as it is kept: which key opens which file, for which payment or decision. References only, never what is inside. */
+export type SealedRecordAbout = { kind: 'payment' | 'decision'; id: string };
+export type SealedRecordRow = { orgId: string; about: SealedRecordAbout; contentHash: string; walrusBlobId: string; sealPolicyId: string; mode: 'live' | 'sandbox' };
+export type KeepSealedRecord = (row: SealedRecordRow) => Promise<void>;
+
 type SealDeps = {
   seal: { encrypt(data: string, allowlist: string[]): Promise<{ ciphertext: string; policy: { policyId: string; mode: 'demo' | 'live' } }> };
   store: (ciphertext: string) => Promise<{ blobId: string; mode: string }>;
+  /** Saves which key opens the file (lib/server/sealed-records.ts). A record whose key is not on file could never be opened for an auditor, so it is no record. */
+  keep: KeepSealedRecord;
   env?: NodeJS.ProcessEnv;
 };
 
-export type RecordSealer = (plain: string, orgId?: string) => Promise<{ ok: true; contentHash: Uint8Array; blobId: string; mode: 'live' | 'sandbox' } | { ok: false }>;
+export type RecordSealer = (plain: string, orgId: string, about: SealedRecordAbout) => Promise<{ ok: true; contentHash: Uint8Array; blobId: string; mode: 'live' | 'sandbox' } | { ok: false }>;
 
 /**
  * Seal one plain record and store the ciphertext, failing closed in production without the live services. The hash is of the plain
  * record. The auditor and the business may read it (Seal allowlist). Used for a payment's record and for each decision record.
+ * The key's id is saved before the record counts as made: if it cannot be, there is no record, and no payment.
  */
 export function makeRecordSealer(deps: SealDeps): RecordSealer {
   const env = deps.env ?? process.env;
-  return async (plain, orgId) => {
+  return async (plain, orgId, about) => {
     const production = isProductionRuntime(env);
     const contentHash = createHash('sha256').update(plain).digest();
     try {
-      const sealed = await deps.seal.encrypt(Buffer.from(plain, 'utf8').toString('base64'), orgId ? [orgId, 'auditor'] : ['auditor']);
+      const sealed = await deps.seal.encrypt(Buffer.from(plain, 'utf8').toString('base64'), [orgId, 'auditor']);
       if (production && sealed.policy.mode !== 'live') return { ok: false };
       const blob = await deps.store(sealed.ciphertext);
       if (production && blob.mode !== 'live') return { ok: false };
-      if (!blob.blobId) return { ok: false };
-      return { ok: true, contentHash: new Uint8Array(contentHash), blobId: blob.blobId, mode: sealed.policy.mode === 'live' && blob.mode === 'live' ? 'live' : 'sandbox' };
+      // B3: the blob id is anchored as its UTF-8 bytes, and audit_anchor::anchor refuses more than 64 of them.
+      if (!blob.blobId || Buffer.byteLength(blob.blobId, 'utf8') > MAX_WALRUS_BLOB_ID_BYTES) return { ok: false };
+      const mode = sealed.policy.mode === 'live' && blob.mode === 'live' ? 'live' : 'sandbox';
+      if (!sealed.policy.policyId) return { ok: false };
+      await deps.keep({ orgId, about, contentHash: contentHash.toString('hex'), walrusBlobId: Buffer.from(blob.blobId, 'utf8').toString('hex'), sealPolicyId: sealed.policy.policyId, mode });
+      return { ok: true, contentHash: new Uint8Array(contentHash), blobId: blob.blobId, mode };
     } catch {
       return { ok: false };
     }
@@ -135,7 +148,7 @@ export function makeRecordSealer(deps: SealDeps): RecordSealer {
 export function makePaymentRecorder(deps: SealDeps): PaymentRecorder {
   const sealer = makeRecordSealer(deps);
   return async (input) => {
-    const sealed = await sealer(canonicalRecord(input), input.orgId);
+    const sealed = await sealer(canonicalRecord(input), input.orgId, { kind: 'payment', id: input.transferId });
     if (!sealed.ok) return refuse();
     return { ok: true, contentHash: sealed.contentHash, walrusBlobId: new TextEncoder().encode(sealed.blobId), mode: sealed.mode };
   };

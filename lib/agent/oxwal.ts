@@ -8,7 +8,6 @@ import { liveHandoffDeps, prepareUsdcHandoff, usdcHandoffFor, type UsdcHandoff }
 import {
   assertZekeLane,
   classifyLaneIntent,
-  formatUsdcAllowance,
   laneRefusalText,
   treasuryCustodyRefusal,
   treasuryRedemptionText,
@@ -44,7 +43,7 @@ import {
   TRUTHFUL_SPANS,
   type ClaimPattern,
 } from './zeke-claim-patterns.ts';
-import { gaslessEnabled, isOnboarding, laneAccess } from '../payments/stablecoin-lane.ts';
+import { gaslessEnabled, laneAccess } from '../payments/stablecoin-lane.ts';
 import { kindInScope, launchScope } from '../server/launch-scope.ts';
 import type { KybLifecycleState } from '../compliance/kyb-state.ts';
 import {
@@ -262,7 +261,7 @@ export const OXWAL_SYSTEM_PROMPT = [
   'When it returns NEEDS_MORE, ask for the missing field it names and say why that corridor asks. Ask for one or two things at a time, never a list of nine.',
 
   // What an unverified business may do.
-  'A business that has not finished verification can send USDC on Sui to wallet recipients it has saved, up to 5,000 USDC in any 30 days shared with x402 payments. USD in, local-currency payouts, USD-to-local conversion and Treasury stay locked until it is verified.',
+  'A business that has not finished verification cannot move money at all: no USDC payments, no x402 payments, no adding money, no USD in, no local-currency payouts and no Treasury. All of it opens when the business is verified. Point it to Account setup to finish verification.',
   'When a propose tool refuses with a lane message, relay that message as written. Do not soften it, suggest a workaround, or offer to prepare the payment in another currency or through another route.',
   'You cannot send a wallet transfer yourself: the business signs it in its own wallet on the Send screen. For a wallet recipient, say that and point there.',
   'To pay several saved recipients at once, ask the person to attach a payout sheet (a CSV or spreadsheet with the columns recipient, amount and reference) with the paperclip, or to paste the rows. Splash reads the file itself and shows the rows for the person to check. You never see its contents and you cannot draft a batch.',
@@ -2053,12 +2052,12 @@ const SPLASH_ANSWERS: Array<{ test: RegExp; reply: string | (() => string); skip
     // FX rate
     test: /\b(rate|fx|exchange|peso|php price|convert)\b/,
     skipIf: /\b(hold|lock)\b/, // rate-hold questions get the hold answer below
-    reply: 'The desk models 1 USD ~ 56.42 PHP right now. A quote locks for 30 seconds at review, and you can hold a rate for 48 hours from Transfer, at the quote step. Before a payout starts, Splash checks the USDT/USDC price on DeepBook, the on-chain order book on Sui, and pauses it if the peg has drifted past the threshold or cannot be read.',
+    reply: 'The desk models 1 USD ~ 56.42 PHP right now. A quote locks for 30 seconds at review, and you can hold a rate for 48 hours from Payments, at the quote step. Before a payout starts, Splash checks the USDT/USDC price on DeepBook, the on-chain order book on Sui, and pauses it if the peg has drifted past the threshold or cannot be read.',
   },
   {
     // Rate holds
     test: /\b(rate hold|hold (a|the|this) rate|lock (a|the|this) rate|48h|hold for)\b/,
-    reply: 'A rate hold pins a quote for 48 hours. You can hold a rate for 48 hours from Transfer, at the quote step, and your active holds are listed on Transfer to use later. The hold is recorded with its evidence so approvers can see exactly what was promised.',
+    reply: 'A rate hold pins a quote for 48 hours. You can hold a rate for 48 hours from Payments, at the quote step, and your active holds are listed on Payments to use later. The hold is recorded with its evidence so approvers can see exactly what was promised.',
   },
   {
     // Treasury / yield — QUESTIONS only; allocate/sweep actions flow to the planner
@@ -2234,7 +2233,7 @@ const SPLASH_ANSWERS: Array<{ test: RegExp; reply: string | (() => string); skip
     // Onboarding / getting started
     test: /\b(how (do|to) (i|we) (start|begin|use)|get started|onboard|new here|tutorial|guide)\b/,
     reply: scoped(
-      'Quick tour: Transfer sends one payout (beneficiary > delivery > locked quote > receipt). Batch payouts pays up to 20 saved recipients from a sheet, and your owners sign it once. Invoices collects money with Seal-protected pay links. Treasury puts idle USD to work. I sit on top — ask me to read state or prepare any of it, and you approve.',
+      'Quick tour: Payments sends one payout (beneficiary > delivery > locked quote > receipt). Batch payouts pays up to 20 saved recipients from a sheet, and your owners sign it once. Invoices collects money with Seal-protected pay links. Treasury puts idle USD to work. I sit on top — ask me to read state or prepare any of it, and you approve.',
       'Quick tour: Wallet pays a saved Sui wallet recipient in USDC, approved in your workspace and signed in your own wallet, with no gas, and Splash’s fee, if any, shown before you sign. Invoices gives you pay links a payer can settle in USDC on Sui. Recipients holds the wallets you pay. I sit on top: ask me to read state or prepare a USDC transfer, and you approve and sign.',
     ),
   },
@@ -3264,18 +3263,9 @@ async function laneRefusalFor(orgId: string, message: string, known?: KybLifecyc
   // (v2 D9), it points to the Treasury page. The propose tools refuse the same
   // way underneath.
   if (laneAccess(state, intent.lane).allowed) return intent.lane === 'TREASURY' ? treasuryCustodyRefusal() : null;
-  const text = laneRefusalText(intent.lane, state, intent.currency);
-  if (!isOnboarding(state) || !process.env.DATABASE_URL) return text;
-  try {
-    const [{ getDb }, { readAllowance }] = await Promise.all([
-      import('../db/client.ts'),
-      import('../server/stablecoin-outflows.ts'),
-    ]);
-    const { allowance } = await readAllowance(getDb(), orgId);
-    return `${text}\n\nRight now you have ${formatUsdcAllowance(allowance.remainingMinor)} USDC of that allowance left.`;
-  } catch {
-    return text;
-  }
+  // Nothing moves before verification (2026-12-19), so there is no allowance
+  // left to quote beside the refusal.
+  return laneRefusalText(intent.lane, state, intent.currency);
 }
 
 export function stringifyAgentJson(value: unknown): string {
