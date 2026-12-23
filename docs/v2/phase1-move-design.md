@@ -672,6 +672,12 @@ Modules: `splash_spend` (app type, permits, intents, approvals, paying) and
     two spent entries from each list; the wallet prunes more with
     `prune_policy_totals`. Views: `policy_threshold_total`,
     `policy_total_count`.
+  - **(Audit 21 Dec 2026) A staff member's intent paid by someone else** always
+    needs an owner's approval, and counts in the maker's own total as well as
+    the payer's. Being approved, it never counts in the policy-wide total. The
+    check counts the largest of the three totals: the payer's, the
+    policy-wide one and, when someone else pays, the maker's. Such a payment
+    prunes twice as many spent entries, because it records two totals.
   - The cost: `pay_intent` takes the policy mutably, so every payment under
     one business is sequenced on its policy object.
 - **What a core upgrade can still do (R2, stated plainly).** Additive policy

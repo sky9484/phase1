@@ -14,6 +14,12 @@
  * read from the chain on 15 November 2026. Every `spend_policy::…` and
  * `splash_spend::…` function the app's code names must be among them.
  *
+ * The audit of 21 Dec 2026 added three more, which read a `PayoutApproval`
+ * (`approval_recipient`, `approval_kind`, `approval_commitment`). It also
+ * changed what `splash_spend::accept` takes: the clock, now. This file checks
+ * names, not arguments, so it does NOT say this app works against the old
+ * package: accepting a rule there fails until the package is published again.
+ *
  * When testnet runs a package published from this source, this file has
  * done its work: replace the list with that package's, or delete the file.
  *
@@ -46,6 +52,8 @@ const TESTNET_PUBLIC = {
 };
 /** What pre-audit B1 added. */
 const ADDED_BY_B1 = ['policy_threshold_total', 'policy_total_count', 'prune_policy_totals'];
+/** What the audit of 21 Dec 2026 added. */
+const ADDED_BY_AUDIT = ['approval_recipient', 'approval_kind', 'approval_commitment'];
 
 const ROOT = new URL('../', import.meta.url);
 
@@ -74,12 +82,13 @@ function named(src) {
  */
 const publicFns = (move) => [...move.matchAll(/^(#\[test_only\]\s*(?:\/\/\/.*\s*)*)?public fun ([a-z_][a-z0-9_]*)/gm)].filter((m) => !m[1]).map((m) => m[2]);
 
-test('the list is the package before B1: this source adds exactly the three policy-wide functions to it', async () => {
+test('the list is the package before B1: this source adds exactly the policy-wide functions and the approval reads to it', async () => {
   const policy = publicFns(await readFile(new URL('move/splash_spend/sources/spend_policy.move', ROOT), 'utf8'));
   const spend = publicFns(await readFile(new URL('move/splash_spend/sources/splash_spend.move', ROOT), 'utf8'));
   for (const fn of ADDED_BY_B1) assert.ok(!TESTNET_PUBLIC.spend_policy.includes(fn), `${fn} is not on testnet`);
+  for (const fn of ADDED_BY_AUDIT) assert.ok(!TESTNET_PUBLIC.splash_spend.includes(fn), `${fn} is not on testnet`);
   assert.deepEqual([...policy].sort(), [...TESTNET_PUBLIC.spend_policy, ...ADDED_BY_B1].sort(), 'spend_policy: testnet, and what B1 added');
-  assert.deepEqual([...spend].sort(), [...TESTNET_PUBLIC.splash_spend].sort(), 'splash_spend: B1 added no public function');
+  assert.deepEqual([...spend].sort(), [...TESTNET_PUBLIC.splash_spend, ...ADDED_BY_AUDIT].sort(), 'splash_spend: testnet, and what the audit added');
 });
 
 test('every splash_spend function the app names exists in the package on testnet', async () => {

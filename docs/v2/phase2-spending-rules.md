@@ -213,6 +213,11 @@ policy-wide totals as `policy_threshold_total` counts them, and
   and the alert says so rather than that no approval was asked for (part of
   what they paid may have carried one).
 
+A staff member's intent paid by a colleague (audit 21 Dec 2026) counts in
+both people's own totals, so `same_recipient_many_spenders` adds it twice and
+can flag early. The app does not build such a payment: each person opens and
+pays their own. The alert blocks nothing.
+
 The spend view's `nearThreshold` flag and `beforeApprovalMinor` on each
 running total count the same larger total; `countedMinor` stays the
 payer's own.
