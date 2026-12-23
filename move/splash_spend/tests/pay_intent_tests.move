@@ -18,6 +18,9 @@
 #[allow(implicit_const_copy)]
 module splash_spend::pay_intent_tests;
 
+use splash_spend::test_clock::advance_ms;
+use fun advance_ms as sui::clock::Clock.advance_ms;
+
 use splash_core::audit_anchor;
 use splash_core::address_registry;
 use splash_core::business_account::{Self, BusinessAccount};
@@ -71,6 +74,12 @@ const SPLASH_PARTNER: address = @0x9A3;
 const OTHER_BUSINESS: address = @0xB13;
 /// A verified Sui recipient that is NOT the beneficiary's partner address.
 const OTHER_PARTNER: address = @0x9A2;
+
+/// How long before a window ends the "late" payments in the window tests
+/// land. Each Sui 1.86.1 test transaction moves the clock 1 ms and a clock
+/// cannot be set back, so a payment and the boundary check after it cannot
+/// be 1 ms apart. The boundary checks themselves stay exact.
+const LATE: u64 = 1_000;
 /// Never verified anywhere.
 const UNLISTED: address = @0x0FF;
 /// A left-padded EVM address, verified on domain 0 only.
@@ -94,6 +103,9 @@ const THRESHOLD: u64 = 10_000_000_000;
 const FUNDS: u64 = 100_000_000_000;
 /// Each allowance's lifetime cap: 50,000 USDC.
 const ALLOWANCE_CAP: u256 = 50_000_000_000;
+/// When a test rule ends: the clock starts at day one, and a rule may run
+/// at most 366 days (`MAX_RULE_LIFETIME_MS`).
+const RULE_END_MS: u64 = 31_708_800_000;
 const BRIDGE_FEE: u64 = 1_000_000;
 const BRIDGE_FINALITY: u32 = 1000;
 
@@ -136,7 +148,7 @@ fun setup_with(accept_other: bool): (Scenario, Fx) {
         let mut config = s.take_shared<ComplianceConfig>();
         let c = s.take_shared<Clock>();
         let admin = business_account::admin_cap_for_testing(s.ctx());
-        compliance_config::propose_addition<SettleWitness>(
+        compliance_config::propose_addition_for_testing<SettleWitness>(
             &admin,
             &mut config,
             compliance_config::registry_settlement_app(),
@@ -147,7 +159,7 @@ fun setup_with(accept_other: bool): (Scenario, Fx) {
             s.ctx(),
         );
         if (accept_other) {
-            compliance_config::propose_addition<OTHER>(
+            compliance_config::propose_addition_for_testing<OTHER>(
                 &admin,
                 &mut config,
                 compliance_config::registry_asset(),
@@ -169,7 +181,7 @@ fun setup_with(accept_other: bool): (Scenario, Fx) {
     {
         let mut config = s.take_shared<ComplianceConfig>();
         let mut c = s.take_shared<Clock>();
-        c.increment_for_testing(compliance_config::addition_notice_ms());
+        c.advance_ms(compliance_config::addition_notice_ms());
         let admin = business_account::admin_cap_for_testing(s.ctx());
         compliance_config::activate_addition<SettleWitness>(
             &admin,
@@ -303,11 +315,13 @@ fun grant(s: &mut Scenario, policy: ID, spender: address, lifetime_cap: u256): I
             spender,
             option::some(lifetime_cap),
             option::none(),
-            option::some(std::u64::max_value!()),
-            option::none(),
+            option::some(RULE_END_MS),
+            option::some(allowance::monthly_rate_limit(std::u64::max_value!() as u256)),
             s.ctx(),
         );
-        splash_spend::accept(proposal, &policy, &account, s.ctx());
+        let rule_clock = s.take_shared<Clock>();
+        splash_spend::accept(proposal, &policy, &account, &rule_clock, s.ctx());
+        ts::return_shared(rule_clock);
         ts::return_shared(account);
         ts::return_shared(policy);
     };
@@ -517,15 +531,34 @@ fun pay(s: &mut Scenario, fx: &Fx, payer: address, alw: ID, intent: ID, with_app
 /// exactly its amount from the wallet's address balance. The quote deadline
 /// is five minutes from now, or the approval's, whichever is earlier, as a
 /// PTB builder sets it.
+/// `pay`, with the clock moved `by_ms` inside the paying transaction.
+fun pay_after(s: &mut Scenario, fx: &Fx, payer: address, alw: ID, intent: ID, by_ms: u64) {
+    s.next_tx(payer);
+    pay_in_tx_after(s, fx.account, fx.policy, alw, intent, option::none(), by_ms);
+}
+
 fun pay_in_tx(s: &mut Scenario, account: ID, policy: ID, alw: ID, intent: ID, approval: Option<PayoutApproval>) {
+    pay_in_tx_after(s, account, policy, alw, intent, approval, 0);
+}
+
+fun pay_in_tx_after(
+    s: &mut Scenario,
+    account: ID,
+    policy: ID,
+    alw: ID,
+    intent: ID,
+    approval: Option<PayoutApproval>,
+    by_ms: u64,
+) {
     let mut allowance = s.take_shared_by_id<Allowance<Balance<USDC>>>(alw);
     let mut intent = s.take_shared_by_id<PaymentIntent>(intent);
     let mut account = s.take_shared_by_id<BusinessAccount>(account);
     let mut policy = s.take_shared_by_id<SpendPolicy>(policy);
     let config = s.take_shared<ComplianceConfig>();
-    let c = s.take_shared<Clock>();
+    let mut c = s.take_shared<Clock>();
     let fees = s.take_shared<FeeConfig>();
     let reg = s.take_shared<address_registry::Registry>();
+    if (by_ms > 0) c.advance_ms(by_ms);
     let amount = payment_intent::amount_usd(&intent);
     let mut settle_by = h::settle_by(&c);
     approval.do_ref!(|a| settle_by = settle_by.min(splash_spend::approval_settle_by_ms(a)));
@@ -609,7 +642,7 @@ fun wallet_policy(s: &mut Scenario, fx: &Fx): SpendPolicy {
 fun advance(s: &mut Scenario, ms: u64) {
     s.next_tx(STRANGER);
     let mut c = s.take_shared<Clock>();
-    c.increment_for_testing(ms);
+    c.advance_ms(ms);
     ts::return_shared(c);
 }
 
@@ -842,7 +875,7 @@ fun staff_creates_and_pays_in_the_same_transaction() {
             s.ctx(),
         );
         assert_eq!(payment_intent::status(&intent), payment_intent::status_confirmed());
-        payment_intent::delete_finalized(intent);
+        payment_intent::delete_finalized(intent, s.ctx());
         assert!(payment_intent::payment_ref_used(&account, h::payment_ref(1)));
         ts::return_shared(reg);
         ts::return_shared(fees);
@@ -962,12 +995,86 @@ fun staff_pays_an_intent_the_wallet_opened() {
 #[test]
 /// The payer must be a spender and the maker current staff; they need not be
 /// the same person. A junior pays a senior's intent within the junior's own
-/// ceiling.
+/// ceiling, with an owner's approval: someone else's staff intent always
+/// needs one (audit 21 Dec 2026, item 5).
 fun one_staff_member_pays_another_staff_members_intent() {
     let (mut s, fx) = setup();
     let intent = open(&mut s, &fx, STAFF, 1, payment_intent::kind_wallet(), SUPPLIER, PAY);
-    pay(&mut s, &fx, JUNIOR, fx.junior, intent, false);
+    approve(&mut s, &fx, h::owner_3(), intent, JUNIOR);
+    pay(&mut s, &fx, JUNIOR, fx.junior, intent, true);
     assert_eq!(coin_received(&mut s, SUPPLIER), PAY);
+    s.end();
+}
+
+#[test]
+#[expected_failure(abort_code = splash_spend::E_APPROVAL_REQUIRED)]
+/// Without that approval a colleague cannot pay it, however small.
+fun a_colleague_cannot_pay_a_staff_intent_without_an_owner_approval() {
+    let (mut s, fx) = setup();
+    let intent = open(&mut s, &fx, STAFF, 1, payment_intent::kind_wallet(), SUPPLIER, PAY);
+    pay(&mut s, &fx, JUNIOR, fx.junior, intent, false);
+    s.end();
+}
+
+#[test]
+#[expected_failure(abort_code = splash_spend::E_APPROVAL_REQUIRED)]
+/// Audit 21 Dec 2026, item 5. The quorum takes JUNIOR's rule back by
+/// revoking the allowance, but JUNIOR is still listed as staff. JUNIOR
+/// opens an intent and a colleague pays it from the colleague's own rule:
+/// refused without an owner's approval, so the revocation holds.
+fun a_revoked_staff_members_intent_cannot_be_paid_by_a_colleague() {
+    let (mut s, fx) = setup();
+    s.next_tx(h::wallet());
+    {
+        let ids = ts::ids_for_sender<allowance::AllowanceCap<Balance<USDC>>>(&s);
+        let mut found = false;
+        ids.do!(|id| {
+            let cap = s.take_from_sender_by_id<allowance::AllowanceCap<Balance<USDC>>>(id);
+            if (!found && allowance::allowance_cap_allowance(&cap) == fx.junior) {
+                found = true;
+                let alw = s.take_shared_by_id<Allowance<Balance<USDC>>>(fx.junior);
+                allowance::revoke(cap, alw);
+            } else {
+                s.return_to_sender(cap);
+            };
+        });
+        assert!(found);
+    };
+    let intent = open(&mut s, &fx, JUNIOR, 70, payment_intent::kind_wallet(), SUPPLIER, PAY);
+    pay(&mut s, &fx, STAFF, fx.staff, intent, false);
+    s.end();
+}
+
+#[test]
+#[expected_failure(abort_code = splash_spend::E_APPROVAL_REQUIRED)]
+/// Audit 21 Dec 2026, item 4. A payment of STAFF's intent made by a
+/// colleague counts toward STAFF's own total to that recipient, so an
+/// invoice cannot be split across payers to stay under the threshold.
+/// STAFF pays 9,500, JUNIOR pays STAFF's next 500 (approved), and STAFF's
+/// next 500 takes STAFF over 10,000: it needs an approval. Counted by payer
+/// alone, STAFF would stand at 10,000 and pass.
+fun a_colleagues_payment_counts_toward_the_makers_total() {
+    let (mut s, fx) = setup();
+    let first = open(&mut s, &fx, STAFF, 71, payment_intent::kind_wallet(), SUPPLIER, THRESHOLD - PAY);
+    pay(&mut s, &fx, STAFF, fx.staff, first, false);
+    let second = open(&mut s, &fx, STAFF, 72, payment_intent::kind_wallet(), SUPPLIER, PAY);
+    approve(&mut s, &fx, h::owner_3(), second, JUNIOR);
+    pay(&mut s, &fx, JUNIOR, fx.junior, second, true);
+    let third = open(&mut s, &fx, STAFF, 73, payment_intent::kind_wallet(), SUPPLIER, PAY);
+    pay(&mut s, &fx, STAFF, fx.staff, third, false);
+    s.end();
+}
+
+#[test]
+/// The same sequence with one payer stands at exactly 10,000 and passes:
+/// the test above fails only because the maker's total is counted.
+fun the_same_sequence_by_one_payer_reaches_exactly_the_threshold() {
+    let (mut s, fx) = setup();
+    let first = open(&mut s, &fx, STAFF, 71, payment_intent::kind_wallet(), SUPPLIER, THRESHOLD - PAY);
+    pay(&mut s, &fx, STAFF, fx.staff, first, false);
+    let second = open(&mut s, &fx, STAFF, 72, payment_intent::kind_wallet(), SUPPLIER, PAY);
+    // Both pay without an approval: STAFF's total is exactly the threshold.
+    pay(&mut s, &fx, STAFF, fx.staff, second, false);
     s.end();
 }
 
@@ -1341,11 +1448,13 @@ fun an_allowance_in_another_asset_cannot_be_accepted() {
         STAFF,
         option::some(ALLOWANCE_CAP),
         option::none(),
-        option::some(std::u64::max_value!()),
-        option::none(),
+        option::some(RULE_END_MS),
+        option::some(allowance::monthly_rate_limit(std::u64::max_value!() as u256)),
         s.ctx(),
     );
-    splash_spend::accept(proposal, &policy, &account, s.ctx());
+    let rule_clock = s.take_shared<Clock>();
+    splash_spend::accept(proposal, &policy, &account, &rule_clock, s.ctx());
+    ts::return_shared(rule_clock);
     ts::return_shared(account);
     ts::return_shared(policy);
     s.end();
@@ -1365,8 +1474,8 @@ fun paying_in_another_asset_aborts() {
             STAFF,
             option::some(ALLOWANCE_CAP),
             option::none(),
-            option::some(std::u64::max_value!()),
-            option::none(),
+            option::some(RULE_END_MS),
+            option::some(allowance::monthly_rate_limit(std::u64::max_value!() as u256)),
             s.ctx(),
         );
         balance::create_for_testing<OTHER>(FUNDS).send_funds(h::wallet());
@@ -1494,8 +1603,8 @@ fun an_allowance_from_another_funder_aborts() {
             STAFF,
             option::some(ALLOWANCE_CAP),
             option::none(),
-            option::some(std::u64::max_value!()),
-            option::none(),
+            option::some(RULE_END_MS),
+            option::some(allowance::monthly_rate_limit(std::u64::max_value!() as u256)),
             s.ctx(),
         );
         balance::create_for_testing<USDC>(FUNDS).send_funds(h::owner_2());
@@ -1552,11 +1661,13 @@ fun a_proposal_from_another_funder_cannot_be_accepted() {
         STAFF,
         option::some(ALLOWANCE_CAP),
         option::none(),
-        option::some(std::u64::max_value!()),
-        option::none(),
+        option::some(RULE_END_MS),
+        option::some(allowance::monthly_rate_limit(std::u64::max_value!() as u256)),
         s.ctx(),
     );
-    splash_spend::accept(proposal, &policy, &account, s.ctx());
+    let rule_clock = s.take_shared<Clock>();
+    splash_spend::accept(proposal, &policy, &account, &rule_clock, s.ctx());
+    ts::return_shared(rule_clock);
     ts::return_shared(account);
     ts::return_shared(policy);
     s.end();
@@ -1576,8 +1687,8 @@ fun an_allowance_not_bound_to_the_app_cannot_be_drawn() {
         STAFF,
         option::some(ALLOWANCE_CAP),
         option::none(),
-        option::some(std::u64::max_value!()),
-        option::none(),
+        option::some(RULE_END_MS),
+        option::some(allowance::monthly_rate_limit(std::u64::max_value!() as u256)),
         s.ctx(),
     );
     let effects = s.next_tx(STAFF);
@@ -2977,7 +3088,7 @@ fun second_config(s: &mut Scenario): (ID, ID) {
         let mut config = s.take_shared_by_id<ComplianceConfig>(second);
         let c = s.take_shared<Clock>();
         let admin = business_account::admin_cap_for_testing(s.ctx());
-        compliance_config::propose_addition<SettleWitness>(
+        compliance_config::propose_addition_for_testing<SettleWitness>(
             &admin,
             &mut config,
             compliance_config::registry_settlement_app(),
@@ -2995,7 +3106,7 @@ fun second_config(s: &mut Scenario): (ID, ID) {
     {
         let mut config = s.take_shared_by_id<ComplianceConfig>(second);
         let mut c = s.take_shared<Clock>();
-        c.increment_for_testing(compliance_config::addition_notice_ms());
+        c.advance_ms(compliance_config::addition_notice_ms());
         let admin = business_account::admin_cap_for_testing(s.ctx());
         compliance_config::activate_addition<SettleWitness>(
             &admin,
@@ -3171,11 +3282,13 @@ fun a_proposal_not_named_for_the_policy_cannot_be_accepted() {
         STAFF,
         option::some(ALLOWANCE_CAP),
         option::none(),
-        option::some(std::u64::max_value!()),
-        option::none(),
+        option::some(RULE_END_MS),
+        option::some(allowance::monthly_rate_limit(std::u64::max_value!() as u256)),
         s.ctx(),
     );
-    splash_spend::accept(proposal, &policy, &account, s.ctx());
+    let rule_clock = s.take_shared<Clock>();
+    splash_spend::accept(proposal, &policy, &account, &rule_clock, s.ctx());
+    ts::return_shared(rule_clock);
     ts::return_shared(account);
     ts::return_shared(policy);
     s.end();
@@ -3225,7 +3338,12 @@ fun total_paid_to(s: &mut Scenario, fx: &Fx, payer: address, kind: u8, to: addre
 
 /// STAFF opens a bank payout to `to` for `beneficiary` and shares it.
 fun open_bank(s: &mut Scenario, fx: &Fx, n: u8, to: address, beneficiary: vector<u8>, amount: u64): ID {
-    s.next_tx(STAFF);
+    open_bank_as(s, fx, STAFF, n, to, beneficiary, amount)
+}
+
+/// `open_bank`, opened by `maker`.
+fun open_bank_as(s: &mut Scenario, fx: &Fx, maker: address, n: u8, to: address, beneficiary: vector<u8>, amount: u64): ID {
+    s.next_tx(maker);
     let policy = s.take_shared_by_id<SpendPolicy>(fx.policy);
     let mut account = s.take_shared_by_id<BusinessAccount>(fx.account);
     let config = s.take_shared<ComplianceConfig>();
@@ -3324,11 +3442,11 @@ fun the_window_starts_at_the_first_payment_in_it() {
     let first = open(&mut s, &fx, STAFF, 1, payment_intent::kind_wallet(), SUPPLIER, PAY);
     pay(&mut s, &fx, STAFF, fx.staff, first, false);
     assert_eq!(window_start(&mut s, &fx), option::some(start));
-    advance(&mut s, spend_policy::default_running_window_ms() - 1);
+    advance(&mut s, spend_policy::default_running_window_ms() - LATE);
     let second = open(&mut s, &fx, STAFF, 2, payment_intent::kind_wallet(), SUPPLIER, PAY);
     pay(&mut s, &fx, STAFF, fx.staff, second, false);
     assert_eq!(window_start(&mut s, &fx), option::some(start));
-    advance(&mut s, 1);
+    advance(&mut s, LATE);
     assert_eq!(window_start(&mut s, &fx), option::none());
     let later = now(&mut s);
     let third = open(&mut s, &fx, STAFF, 3, payment_intent::kind_wallet(), SUPPLIER, PAY);
@@ -3377,11 +3495,11 @@ fun the_window_is_anchored_at_its_first_payment() {
     let (mut s, fx) = setup();
     let first = open(&mut s, &fx, STAFF, 1, payment_intent::kind_wallet(), SUPPLIER, PAY);
     pay(&mut s, &fx, STAFF, fx.staff, first, false);
-    advance(&mut s, spend_policy::default_running_window_ms() - 1);
+    advance(&mut s, spend_policy::default_running_window_ms() - LATE);
     let second = open(&mut s, &fx, STAFF, 2, payment_intent::kind_wallet(), SUPPLIER, PAY);
     pay(&mut s, &fx, STAFF, fx.staff, second, false);
     assert_eq!(total_paid(&mut s, &fx, STAFF, payment_intent::kind_wallet(), SUPPLIER), 2 * PAY);
-    advance(&mut s, 1);
+    advance(&mut s, LATE);
     assert_eq!(total_paid(&mut s, &fx, STAFF, payment_intent::kind_wallet(), SUPPLIER), 0);
     s.end();
 }
@@ -3701,13 +3819,11 @@ fun priming_a_window_does_not_double_the_threshold() {
     let (mut s, fx) = setup();
     let prime = open(&mut s, &fx, STAFF, 1, payment_intent::kind_wallet(), SUPPLIER, 1);
     pay(&mut s, &fx, STAFF, fx.staff, prime, false);
-    advance(&mut s, spend_policy::default_running_window_ms() - 2);
+    advance(&mut s, spend_policy::default_running_window_ms() - 10);
     let a = open(&mut s, &fx, STAFF, 2, payment_intent::kind_wallet(), SUPPLIER, THRESHOLD - 1);
     let b = open(&mut s, &fx, STAFF, 3, payment_intent::kind_wallet(), SUPPLIER, THRESHOLD);
-    advance(&mut s, 1);
-    pay(&mut s, &fx, STAFF, fx.staff, a, false);
-    advance(&mut s, 1);
-    pay(&mut s, &fx, STAFF, fx.staff, b, false);
+    pay_after(&mut s, &fx, STAFF, fx.staff, a, 9);
+    pay_after(&mut s, &fx, STAFF, fx.staff, b, 1);
     s.end();
 }
 
@@ -3719,10 +3835,10 @@ fun a_part_paid_late_in_a_window_counts_in_the_next() {
     let (mut s, fx) = setup();
     let prime = open(&mut s, &fx, STAFF, 1, payment_intent::kind_bank_payout(), h::recipient(), PAY);
     pay(&mut s, &fx, STAFF, fx.staff, prime, false);
-    advance(&mut s, spend_policy::default_running_window_ms() - 1);
+    advance(&mut s, spend_policy::default_running_window_ms() - LATE);
     let a = open(&mut s, &fx, STAFF, 2, payment_intent::kind_bank_payout(), h::recipient(), PAY);
     pay(&mut s, &fx, STAFF, fx.staff, a, false);
-    advance(&mut s, 1);
+    advance(&mut s, LATE);
     let b = open(&mut s, &fx, STAFF, 3, payment_intent::kind_bank_payout(), h::recipient(), THRESHOLD);
     pay(&mut s, &fx, STAFF, fx.staff, b, false);
     s.end();
@@ -3749,12 +3865,12 @@ fun a_windows_total_counts_until_a_window_after_its_last_payment() {
     let w = spend_policy::default_running_window_ms();
     let first = open(&mut s, &fx, STAFF, 1, payment_intent::kind_wallet(), SUPPLIER, PAY);
     pay(&mut s, &fx, STAFF, fx.staff, first, false);
-    advance(&mut s, w - 1);
+    advance(&mut s, w - LATE);
     let second = open(&mut s, &fx, STAFF, 2, payment_intent::kind_wallet(), SUPPLIER, PAY);
     pay(&mut s, &fx, STAFF, fx.staff, second, false);
     assert_eq!(counted_now(&mut s, &fx), 2 * PAY);
     // The window ends: the view of it goes, the count does not.
-    advance(&mut s, 1);
+    advance(&mut s, LATE);
     assert_eq!(total_paid(&mut s, &fx, STAFF, payment_intent::kind_wallet(), SUPPLIER), 0);
     assert_eq!(counted_now(&mut s, &fx), 2 * PAY);
     // A payment opens the next window and carries the first one's total.
@@ -3763,10 +3879,10 @@ fun a_windows_total_counts_until_a_window_after_its_last_payment() {
     assert_eq!(total_paid(&mut s, &fx, STAFF, payment_intent::kind_wallet(), SUPPLIER), PAY);
     assert_eq!(counted_now(&mut s, &fx), 3 * PAY);
     // A window after the first window's last payment, it stops counting.
-    advance(&mut s, w - 1);
+    advance(&mut s, w - LATE);
     assert_eq!(counted_now(&mut s, &fx), PAY);
     // And a window after the third, nothing counts.
-    advance(&mut s, 1);
+    advance(&mut s, LATE);
     assert_eq!(counted_now(&mut s, &fx), 0);
     s.end();
 }
@@ -3797,11 +3913,11 @@ fun an_approved_late_part_counts_in_the_next_window() {
     let (mut s, fx) = setup();
     let first = open(&mut s, &fx, STAFF, 1, payment_intent::kind_wallet(), SUPPLIER, PAY);
     pay(&mut s, &fx, STAFF, fx.staff, first, false);
-    advance(&mut s, spend_policy::default_running_window_ms() - 1);
+    advance(&mut s, spend_policy::default_running_window_ms() - LATE);
     let late = open(&mut s, &fx, STAFF, 2, payment_intent::kind_wallet(), SUPPLIER, THRESHOLD);
     approve(&mut s, &fx, h::owner_2(), late, STAFF);
     pay(&mut s, &fx, STAFF, fx.staff, late, true);
-    advance(&mut s, 1);
+    advance(&mut s, LATE);
     assert_eq!(counted_now(&mut s, &fx), PAY + THRESHOLD);
     let next = open(&mut s, &fx, STAFF, 3, payment_intent::kind_wallet(), SUPPLIER, PAY);
     approve(&mut s, &fx, h::owner_2(), next, STAFF);
@@ -3952,16 +4068,25 @@ fun a_total_still_counting_is_not_pruned_at_its_windows_end() {
     let w = spend_policy::default_running_window_ms();
     let first = open(&mut s, &fx, STAFF, 1, payment_intent::kind_wallet(), SUPPLIER, PAY);
     pay(&mut s, &fx, STAFF, fx.staff, first, false);
-    advance(&mut s, w - 1);
+    advance(&mut s, w - LATE);
     let second = open(&mut s, &fx, STAFF, 2, payment_intent::kind_wallet(), SUPPLIER, PAY);
     pay(&mut s, &fx, STAFF, fx.staff, second, false);
-    advance(&mut s, 1);
+    advance(&mut s, LATE);
     assert_eq!(prune(&mut s, &fx, h::wallet(), 10), 0);
     assert_eq!(entries(&mut s, &fx), 1);
-    advance(&mut s, w - 2);
-    assert_eq!(prune(&mut s, &fx, h::wallet(), 10), 0);
-    advance(&mut s, 1);
-    assert_eq!(prune(&mut s, &fx, h::wallet(), 10), 1);
+    // A window after `second`, less 1 ms, then exactly: one transaction, so
+    // the two prunes can be 1 ms apart.
+    s.next_tx(h::wallet());
+    {
+        let mut policy = s.take_shared_by_id<SpendPolicy>(fx.policy);
+        let mut c = s.take_shared<Clock>();
+        c.advance_ms(w - LATE - 1);
+        assert_eq!(policy.prune_running_totals(10, &c, s.ctx()), 0);
+        c.advance_ms(1);
+        assert_eq!(policy.prune_running_totals(10, &c, s.ctx()), 1);
+        ts::return_shared(c);
+        ts::return_shared(policy);
+    };
     assert_eq!(entries(&mut s, &fx), 0);
     s.end();
 }
@@ -4720,6 +4845,15 @@ fun policy_total(s: &mut Scenario, fx: &Fx, kind: u8, to: address, beneficiary: 
     total
 }
 
+/// `policy_total` as it counts at `at_ms`.
+fun policy_total_at(s: &mut Scenario, fx: &Fx, kind: u8, to: address, beneficiary: vector<u8>, at_ms: u64): u64 {
+    s.next_tx(STRANGER);
+    let policy = s.take_shared_by_id<SpendPolicy>(fx.policy);
+    let total = spend_policy::policy_threshold_total(&policy, kind, to, beneficiary, at_ms);
+    ts::return_shared(policy);
+    total
+}
+
 /// How many policy-wide totals the policy holds.
 fun policy_entries(s: &mut Scenario, fx: &Fx): u64 {
     s.next_tx(STRANGER);
@@ -4804,10 +4938,10 @@ fun the_policy_wide_total_counts_until_a_window_after_its_last_part() {
     let window = spend_policy::default_running_window_ms();
     let first = open(&mut s, &fx, STAFF, 1, payment_intent::kind_wallet(), SUPPLIER, 500_000_000);
     pay(&mut s, &fx, STAFF, fx.staff, first, false);
-    advance(&mut s, window - 1);
+    advance(&mut s, window - LATE);
     let second = open(&mut s, &fx, JUNIOR, 2, payment_intent::kind_wallet(), SUPPLIER, 500_000_000);
     pay(&mut s, &fx, JUNIOR, fx.junior, second, false);
-    advance(&mut s, 2);
+    advance(&mut s, 2 * LATE);
     // STAFF's own total no longer counts its 500 (a window has passed since
     // it paid), but the policy-wide total still counts both parts.
     let third = open(&mut s, &fx, STAFF, 3, payment_intent::kind_wallet(), SUPPLIER, 1_000_000_000);
@@ -4818,12 +4952,13 @@ fun the_policy_wide_total_counts_until_a_window_after_its_last_part() {
 #[test]
 #[expected_failure(abort_code = splash_spend::E_APPROVAL_REQUIRED)]
 /// Bank payouts to one beneficiary add up across payers too, keyed by the
-/// beneficiary: STAFF opens both, STAFF pays one and JUNIOR the other.
+/// beneficiary. Each opens and pays their own, so it is the total that asks
+/// for the approval, not that a colleague pays.
 fun a_bank_payout_split_across_two_staff_needs_an_approval() {
     let (mut s, fx) = setup();
     lower_threshold(&mut s, &fx, 1_500_000_000);
     let first = open_bank(&mut s, &fx, 1, h::recipient(), h::beneficiary(), 1_000_000_000);
-    let second = open_bank(&mut s, &fx, 2, h::recipient(), h::beneficiary(), 1_000_000_000);
+    let second = open_bank_as(&mut s, &fx, JUNIOR, 2, h::recipient(), h::beneficiary(), 1_000_000_000);
     pay(&mut s, &fx, STAFF, fx.staff, first, false);
     pay(&mut s, &fx, JUNIOR, fx.junior, second, false);
     s.end();
@@ -4843,7 +4978,7 @@ fun a_bank_payout_policy_wide_total_is_per_beneficiary() {
         ts::return_shared(p);
     };
     let a = open_bank(&mut s, &fx, 1, h::recipient(), h::beneficiary(), 1_000_000_000);
-    let b = open_bank(&mut s, &fx, 2, h::recipient(), BENEFICIARY_2, 1_000_000_000);
+    let b = open_bank_as(&mut s, &fx, JUNIOR, 2, h::recipient(), BENEFICIARY_2, 1_000_000_000);
     pay(&mut s, &fx, STAFF, fx.staff, a, false);
     pay(&mut s, &fx, JUNIOR, fx.junior, b, false);
     let bank = payment_intent::kind_bank_payout();
@@ -4997,10 +5132,12 @@ fun the_policy_wide_total_stops_at_the_exact_window_end() {
     let wallet = payment_intent::kind_wallet();
     let first = open(&mut s, &fx, STAFF, 1, wallet, SUPPLIER, 1_000_000_000);
     pay(&mut s, &fx, STAFF, fx.staff, first, false);
-    advance(&mut s, window - 1);
-    assert_eq!(policy_total(&mut s, &fx, wallet, SUPPLIER, vector[]), 1_000_000_000);
-    advance(&mut s, 1);
-    assert_eq!(policy_total(&mut s, &fx, wallet, SUPPLIER, vector[]), 0);
+    // Read at the exact times, not by moving the clock there: STAFF's only
+    // payment opened both windows, so they end at the same millisecond.
+    let end = window_end(&mut s, &fx).destroy_some();
+    assert_eq!(policy_total_at(&mut s, &fx, wallet, SUPPLIER, vector[], end - 1), 1_000_000_000);
+    assert_eq!(policy_total_at(&mut s, &fx, wallet, SUPPLIER, vector[], end), 0);
+    advance(&mut s, window);
     let second = open(&mut s, &fx, JUNIOR, 2, wallet, SUPPLIER, 1_000_000_000);
     pay(&mut s, &fx, JUNIOR, fx.junior, second, false);
     assert_eq!(intent_status(&mut s, second), payment_intent::status_confirmed());
@@ -5011,23 +5148,25 @@ fun the_policy_wide_total_stops_at_the_exact_window_end() {
 
 #[test]
 #[expected_failure(abort_code = splash_spend::E_APPROVAL_REQUIRED)]
-/// One millisecond before the window ends, a second staff member may take
-/// the policy-wide total exactly to the threshold without an approval, and
-/// any part above it then needs one.
+/// A second staff member may take the policy-wide total exactly to the
+/// threshold without an approval. Until one millisecond before the window
+/// ends, any part above it needs one.
 fun one_millisecond_before_the_window_end_the_policy_wide_total_still_decides() {
     let (mut s, fx) = setup();
     lower_threshold(&mut s, &fx, 1_500_000_000);
-    let window = spend_policy::default_running_window_ms();
     let wallet = payment_intent::kind_wallet();
     let first = open(&mut s, &fx, STAFF, 1, wallet, SUPPLIER, 1_000_000_000);
     pay(&mut s, &fx, STAFF, fx.staff, first, false);
-    advance(&mut s, window - 1);
     let second = open(&mut s, &fx, JUNIOR, 2, wallet, SUPPLIER, 500_000_000);
     pay(&mut s, &fx, JUNIOR, fx.junior, second, false);
     assert_eq!(intent_status(&mut s, second), payment_intent::status_confirmed());
     assert_eq!(policy_total(&mut s, &fx, wallet, SUPPLIER, vector[]), 1_500_000_000);
     let third = open(&mut s, &fx, STAFF, 3, wallet, SUPPLIER, 1_000_000);
-    pay(&mut s, &fx, STAFF, fx.staff, third, false);
+    // The paying transaction itself moves the clock 1 ms, and then to exactly
+    // 1 ms before the window ends.
+    let end = window_end(&mut s, &fx).destroy_some();
+    let now = now_ms(&mut s);
+    pay_after(&mut s, &fx, STAFF, fx.staff, third, end - 1 - (now + 1));
     s.end();
 }
 
@@ -5044,12 +5183,12 @@ fun the_policy_wide_total_carries_a_late_part_into_the_next_window() {
     let wallet = payment_intent::kind_wallet();
     let a = open(&mut s, &fx, STAFF, 1, wallet, SUPPLIER, 400_000_000);
     pay(&mut s, &fx, STAFF, fx.staff, a, false);
-    advance(&mut s, window - 1);
+    advance(&mut s, window - LATE);
     let b = open(&mut s, &fx, JUNIOR, 2, wallet, SUPPLIER, 500_000_000);
     pay(&mut s, &fx, JUNIOR, fx.junior, b, false);
     assert_eq!(policy_total(&mut s, &fx, wallet, SUPPLIER, vector[]), 900_000_000);
     // The window's end: the late part still counts.
-    advance(&mut s, 1);
+    advance(&mut s, LATE);
     assert_eq!(policy_total(&mut s, &fx, wallet, SUPPLIER, vector[]), 900_000_000);
     let c = open(&mut s, &fx, STAFF, 3, wallet, SUPPLIER, 300_000_000);
     pay(&mut s, &fx, STAFF, fx.staff, c, false);
@@ -5058,10 +5197,10 @@ fun the_policy_wide_total_carries_a_late_part_into_the_next_window() {
     assert_eq!(policy_total(&mut s, &fx, wallet, SUPPLIER, vector[]), 1_200_000_000);
     assert_eq!(policy_entries(&mut s, &fx), 1);
     // The carry counts until a window length after JUNIOR's part...
-    advance(&mut s, window - 2);
+    advance(&mut s, window - 2 * LATE);
     assert_eq!(policy_total(&mut s, &fx, wallet, SUPPLIER, vector[]), 1_200_000_000);
     // ...and not from then: only the new window's 300 counts.
-    advance(&mut s, 1);
+    advance(&mut s, LATE);
     assert_eq!(policy_total(&mut s, &fx, wallet, SUPPLIER, vector[]), 300_000_000);
     // JUNIOR's 1,000 now takes it to 1,300, under the threshold: no approval.
     let d = open(&mut s, &fx, JUNIOR, 4, wallet, SUPPLIER, 1_000_000_000);
@@ -5087,16 +5226,192 @@ fun a_carried_policy_wide_total_needs_an_approval_for_the_part_above_it() {
     let wallet = payment_intent::kind_wallet();
     let a = open(&mut s, &fx, STAFF, 1, wallet, SUPPLIER, 400_000_000);
     pay(&mut s, &fx, STAFF, fx.staff, a, false);
-    advance(&mut s, window - 1);
+    advance(&mut s, window - LATE);
     let b = open(&mut s, &fx, JUNIOR, 2, wallet, SUPPLIER, 500_000_000);
     pay(&mut s, &fx, JUNIOR, fx.junior, b, false);
-    advance(&mut s, 1);
+    advance(&mut s, LATE);
     let c = open(&mut s, &fx, STAFF, 3, wallet, SUPPLIER, 300_000_000);
     pay(&mut s, &fx, STAFF, fx.staff, c, false);
-    advance(&mut s, 1);
     assert_eq!(total_paid(&mut s, &fx, JUNIOR, wallet, SUPPLIER), 500_000_000);
     assert_eq!(policy_total(&mut s, &fx, wallet, SUPPLIER, vector[]), 1_200_000_000);
     let d = open(&mut s, &fx, JUNIOR, 4, wallet, SUPPLIER, 400_000_000);
     pay(&mut s, &fx, JUNIOR, fx.junior, d, false);
+    s.end();
+}
+
+// ─── Audit 21 Dec 2026, item 8 ─────────────────────────────────────────────
+
+/// The wallet proposes a STAFF rule with `expiry` and `cap`, and accepts it.
+fun accept_rule(s: &mut Scenario, fx: &Fx, expiry: Option<u64>, cap: Option<allowance::RateLimit>) {
+    s.next_tx(h::wallet());
+    let policy = s.take_shared_by_id<SpendPolicy>(fx.policy);
+    let account = s.take_shared_by_id<BusinessAccount>(spend_policy::account(&policy));
+    let c = s.take_shared<Clock>();
+    let proposal = allowance::propose_for_app<Balance<USDC>, SPLASH_SPEND>(
+        splash_spend::allowance_name(&policy),
+        STAFF,
+        option::some(ALLOWANCE_CAP),
+        option::none(),
+        expiry,
+        cap,
+        s.ctx(),
+    );
+    splash_spend::accept(proposal, &policy, &account, &c, s.ctx());
+    ts::return_shared(c);
+    ts::return_shared(account);
+    ts::return_shared(policy);
+}
+
+fun monthly(): Option<allowance::RateLimit> { option::some(allowance::monthly_rate_limit(ALLOWANCE_CAP)) }
+
+fun now_ms(s: &mut Scenario): u64 {
+    s.next_tx(h::wallet());
+    let c = s.take_shared<Clock>();
+    let now = c.timestamp_ms();
+    ts::return_shared(c);
+    now
+}
+
+#[test]
+#[expected_failure(abort_code = splash_spend::E_RULE_EXPIRY)]
+/// A rule that never ends is refused, however it was built.
+fun a_rule_with_no_expiry_cannot_be_accepted() {
+    let (mut s, fx) = setup();
+    accept_rule(&mut s, &fx, option::none(), monthly());
+    s.end();
+}
+
+#[test]
+#[expected_failure(abort_code = splash_spend::E_RULE_EXPIRY)]
+/// Nor one that runs more than 366 days.
+fun a_rule_longer_than_a_year_cannot_be_accepted() {
+    let (mut s, fx) = setup();
+    let now = now_ms(&mut s);
+    accept_rule(&mut s, &fx, option::some(now + 31_622_400_000 + 1), monthly());
+    s.end();
+}
+
+#[test]
+#[expected_failure(abort_code = splash_spend::E_RULE_EXPIRY)]
+/// Nor one already over.
+fun a_rule_that_has_already_ended_cannot_be_accepted() {
+    let (mut s, fx) = setup();
+    let now = now_ms(&mut s);
+    accept_rule(&mut s, &fx, option::some(now), monthly());
+    s.end();
+}
+
+#[test]
+#[expected_failure(abort_code = splash_spend::E_RULE_NEEDS_A_CAP)]
+/// A rule must carry a daily or monthly cap; a lifetime cap alone is refused.
+fun a_rule_with_no_recurring_cap_cannot_be_accepted() {
+    let (mut s, fx) = setup();
+    let now = now_ms(&mut s);
+    accept_rule(&mut s, &fx, option::some(now + 30 * 86_400_000), option::none());
+    s.end();
+}
+
+#[test]
+/// Exactly 366 days, with a monthly cap, is accepted.
+fun a_rule_of_exactly_366_days_is_accepted() {
+    let (mut s, fx) = setup();
+    let now = now_ms(&mut s);
+    accept_rule(&mut s, &fx, option::some(now + 31_622_400_000), monthly());
+    s.end();
+}
+
+#[test]
+/// The approval records the payee, kind and payment record it was given for.
+fun an_approval_records_what_the_owner_approved() {
+    let (mut s, fx) = setup();
+    let intent = open(&mut s, &fx, STAFF, 80, payment_intent::kind_wallet(), SUPPLIER, THRESHOLD + 1);
+    approve(&mut s, &fx, h::owner_2(), intent, STAFF);
+    s.next_tx(STAFF);
+    let approval = s.take_from_sender<PayoutApproval>();
+    assert_eq!(splash_spend::approval_recipient(&approval), SUPPLIER);
+    assert_eq!(splash_spend::approval_kind(&approval), payment_intent::kind_wallet());
+    assert_eq!(splash_spend::approval_commitment(&approval), h::commitment());
+    s.return_to_sender(approval);
+    s.end();
+}
+
+#[test]
+#[expected_failure(abort_code = splash_spend::E_APPROVAL_TERMS_CHANGED)]
+/// If the payee differs from the one approved, the approval is refused.
+fun an_approval_for_another_payee_is_refused() {
+    let (mut s, fx) = setup();
+    let intent = open(&mut s, &fx, STAFF, 81, payment_intent::kind_wallet(), SUPPLIER, THRESHOLD + 1);
+    approve(&mut s, &fx, h::owner_2(), intent, STAFF);
+    s.next_tx(STAFF);
+    let mut approval = s.take_from_sender<PayoutApproval>();
+    splash_spend::set_approval_terms_for_testing(
+        &mut approval, @0xBAD, payment_intent::kind_wallet(), vector[], h::commitment(),
+    );
+    pay_in_tx(&mut s, fx.account, fx.policy, fx.staff, intent, option::some(approval));
+    s.end();
+}
+
+#[test]
+#[expected_failure(abort_code = splash_spend::E_APPROVAL_TERMS_CHANGED)]
+/// Likewise if the payment record differs from the one approved.
+fun an_approval_for_another_payment_record_is_refused() {
+    let (mut s, fx) = setup();
+    let intent = open(&mut s, &fx, STAFF, 82, payment_intent::kind_wallet(), SUPPLIER, THRESHOLD + 1);
+    approve(&mut s, &fx, h::owner_2(), intent, STAFF);
+    s.next_tx(STAFF);
+    let mut approval = s.take_from_sender<PayoutApproval>();
+    let mut other = h::commitment();
+    *other.borrow_mut(0) = *other.borrow(0) ^ 1;
+    splash_spend::set_approval_terms_for_testing(
+        &mut approval, SUPPLIER, payment_intent::kind_wallet(), vector[], other,
+    );
+    pay_in_tx(&mut s, fx.account, fx.policy, fx.staff, intent, option::some(approval));
+    s.end();
+}
+
+// ─── B1 and the audit of 21 Dec 2026 together ──────────────────────────────
+
+#[test]
+/// A payment by a colleague is always approved, so it counts in both
+/// people's own totals and never in the policy-wide one: it must not use up
+/// what the others may pay without an approval.
+fun a_colleagues_approved_payment_does_not_count_policy_wide() {
+    let (mut s, fx) = setup();
+    lower_threshold(&mut s, &fx, 1_500_000_000);
+    let wallet = payment_intent::kind_wallet();
+    let first = open(&mut s, &fx, STAFF, 1, wallet, SUPPLIER, 1_000_000_000);
+    approve(&mut s, &fx, h::owner_2(), first, JUNIOR);
+    pay(&mut s, &fx, JUNIOR, fx.junior, first, true);
+    assert_eq!(total_paid(&mut s, &fx, STAFF, wallet, SUPPLIER), 1_000_000_000);
+    assert_eq!(total_paid(&mut s, &fx, JUNIOR, wallet, SUPPLIER), 1_000_000_000);
+    assert_eq!(policy_total(&mut s, &fx, wallet, SUPPLIER, vector[]), 0);
+    s.end();
+}
+
+#[test]
+/// STAFF's own payment of exactly the threshold goes through alone.
+fun a_payment_of_the_whole_threshold_needs_no_approval() {
+    let (mut s, fx) = setup();
+    lower_threshold(&mut s, &fx, 1_500_000_000);
+    let first = open(&mut s, &fx, STAFF, 1, payment_intent::kind_wallet(), SUPPLIER, 1_500_000_000);
+    pay(&mut s, &fx, STAFF, fx.staff, first, false);
+    assert_eq!(intent_status(&mut s, first), payment_intent::status_confirmed());
+    s.end();
+}
+
+#[test]
+#[expected_failure(abort_code = splash_spend::E_APPROVAL_REQUIRED)]
+/// The MAKER's own total decides when it is the largest of the three: what a
+/// colleague paid for STAFF is not in the policy-wide total, yet STAFF's next
+/// payment to the same supplier needs an approval.
+fun the_makers_total_decides_when_the_policy_wide_total_is_lower() {
+    let (mut s, fx) = setup();
+    lower_threshold(&mut s, &fx, 1_500_000_000);
+    let wallet = payment_intent::kind_wallet();
+    let first = open(&mut s, &fx, STAFF, 1, wallet, SUPPLIER, 1_000_000_000);
+    approve(&mut s, &fx, h::owner_2(), first, JUNIOR);
+    pay(&mut s, &fx, JUNIOR, fx.junior, first, true);
+    let second = open(&mut s, &fx, STAFF, 2, wallet, SUPPLIER, 1_000_000_000);
+    pay(&mut s, &fx, STAFF, fx.staff, second, false);
     s.end();
 }

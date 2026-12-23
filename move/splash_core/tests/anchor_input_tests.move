@@ -34,7 +34,7 @@ fun settle_and_anchor(hash: vector<u8>, blob: vector<u8>) {
     let payment = coin::mint_for_testing<USDC>(h::amount(), s.ctx());
     let receipt = h::confirm(&mut intent, &mut account, &config, payment, h::settle_by(&c), &c, s.ctx());
     audit_anchor::anchor(receipt, hash, blob, &c, s.ctx());
-    payment_intent::delete_finalized(intent);
+    payment_intent::delete_finalized(intent, s.ctx());
     ts::return_shared(c);
     ts::return_shared(config);
     ts::return_shared(account);
