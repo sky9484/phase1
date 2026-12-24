@@ -104,6 +104,15 @@ export type OperatorAlert =
       severity: 'warning';
       objectId: string;
       reason: string;
+    }
+  | {
+      /** Who can use the staff console changed, or someone used the shared login (lib/server/staff-accounts.ts).
+       *  Sent so the others see it. Ids only: names and addresses are on the Staff page. */
+      kind: 'staff_access_changed';
+      severity: 'warning';
+      what: 'asked' | 'added' | 'approved' | 'declined' | 'link_sent' | 'removed' | 'shared_login_used';
+      staffId: string | null;
+      by: string | null;
     };
 
 export type OperatorAlertSink = (alert: OperatorAlert) => Promise<void>;
