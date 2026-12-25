@@ -14,7 +14,9 @@
  * screenshots.
  */
 
-export type VerificationEmailKind = 'verify_email' | 'reset_password';
+import { STAFF_LINK_HOURS } from '../staff/view.ts';
+
+export type VerificationEmailKind = 'verify_email' | 'reset_password' | 'staff_login';
 
 export type SendVerificationInput = {
   to: string;
@@ -33,6 +35,8 @@ export type EmailMessage = {
   link?: string;
   /** A page the caller built itself (every inserted value already escaped). Sent as given instead of the generic one. */
   html?: string;
+  /** Where a reply goes, when that is not the sender. The caller has checked it is one address. */
+  replyTo?: string;
   /** Lets the provider recognise a repeat of one send and drop it. Never a secret. */
   idempotencyKey?: string;
 };
@@ -68,6 +72,15 @@ const escapeHtml = (value: string) =>
 /** The message for each kind. Plain words; nothing about the address is
  *  assumed, and the link is the only call to action. */
 export function messageFor(input: SendVerificationInput): { subject: string; text: string; html: string } {
+  if (input.kind === 'staff_login') {
+    const text =
+      'This link sets the password for your own Splash staff login.\n\n' +
+      `Open it within ${STAFF_LINK_HOURS} hours. It works once:\n\n` +
+      `${input.url}\n\n` +
+      'Do not forward it. Whoever opens it can sign in as you. ' +
+      'If you were not expecting this, tell another member of the Splash team.';
+    return { subject: 'Set your Splash staff password', text, html: htmlFor(text, input.url) };
+  }
   if (input.kind === 'reset_password') {
     const text =
       'A password reset was requested for this address.\n\n' +
@@ -122,13 +135,13 @@ export function createConsoleTransport(env: TransportEnv = process.env): EmailTr
 /** Resend over plain HTTPS. No SDK: one endpoint, one bearer token. */
 export function createResendTransport(input: { apiKey: string; from: string; fetch?: typeof fetch }): EmailTransport {
   const doFetch = input.fetch ?? globalThis.fetch;
-  async function post(to: string, subject: string, text: string, html: string, what: string, idempotencyKey?: string) {
+  async function post(to: string, subject: string, text: string, html: string, what: string, idempotencyKey?: string, replyTo?: string) {
     const headers: Record<string, string> = { Authorization: `Bearer ${input.apiKey}`, 'Content-Type': 'application/json' };
     if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
     const response = await doFetch('https://api.resend.com/emails', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ from: input.from, to: [to], subject, text, html }),
+      body: JSON.stringify({ from: input.from, to: [to], subject, text, html, ...(replyTo ? { reply_to: replyTo } : {}) }),
       signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) {
@@ -144,7 +157,7 @@ export function createResendTransport(input: { apiKey: string; from: string; fet
     },
     async sendMessage(message) {
       const html = message.html ?? htmlFor(message.text, message.link ?? null);
-      const response = await post(message.to, message.subject, message.text, html, 'notice', message.idempotencyKey);
+      const response = await post(message.to, message.subject, message.text, html, 'notice', message.idempotencyKey, message.replyTo);
       const body = (await response.json().catch(() => null)) as { id?: unknown } | null;
       return { providerRef: typeof body?.id === 'string' ? body.id : null };
     },

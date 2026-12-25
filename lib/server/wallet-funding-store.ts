@@ -4,14 +4,16 @@
  * Every read and write takes the org: a row of another org reads as absent
  * (WS2). The only lookups without an org are the two a partner webhook needs
  * before it knows whose order it is (`intentForWebhook`, the event ledger),
- * and both return the row's own org for the caller to act within.
+ * and both return the row's own org for the caller to act within. The lists the
+ * scheduled re-check works through (`*ForStaff`, lib/server/funding-recheck.ts)
+ * do the same.
  */
-import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or, sql, type AnyColumn } from 'drizzle-orm';
 
 import { randomUUID } from 'node:crypto';
 
-import { fundingIntents, fundingProviderEvents, fundingSourceChallenges, fundingSourceEvents, fundingSources, walletDepositSync, walletDeposits } from '../db/schema.ts';
-import type { DepositStatus, FundingChannel, FundingSourceKind, HoldReason, IntentStatus, SourceStatus } from '../funding/wallet-funding.ts';
+import { fundingIntents, fundingOriginTransfers, fundingProviderEvents, fundingSourceChallenges, fundingSourceEvents, fundingSources, memberships, passkeyCredentials, receivingAccountKeys, receivingAccounts, users, walletDepositSync, walletDeposits } from '../db/schema.ts';
+import type { ArrivalAsset, DepositStatus, FundingChannel, FundingSourceKind, HoldReason, IntentStatus, SourceStatus } from '../funding/wallet-funding.ts';
 import type { KytScreening } from '../compliance/kyt.ts';
 import type { DrizzleDb } from './wallet-signing-store.ts';
 
@@ -19,6 +21,8 @@ export type SourceRow = typeof fundingSources.$inferSelect;
 export type IntentRow = typeof fundingIntents.$inferSelect;
 export type DepositRow = typeof walletDeposits.$inferSelect;
 export type ChallengeRow = typeof fundingSourceChallenges.$inferSelect;
+export type ReceivingAccountRow = typeof receivingAccounts.$inferSelect;
+export type ReceivingKeyRow = typeof receivingAccountKeys.$inferSelect;
 
 // ─── Sources ────────────────────────────────────────────────────────────────
 
@@ -201,7 +205,7 @@ export type NewDeposit = {
   walletAddress: string;
   suiDigest: string;
   coinType: string;
-  asset: 'USDC' | 'USDT' | 'USDSUI';
+  asset: ArrivalAsset;
   amountMinor: bigint;
   channel: FundingChannel;
   intentId: string | null;
@@ -247,12 +251,25 @@ export async function heldDepositsFromSource(db: DrizzleDb, orgId: string, sourc
 
 export async function moveDeposit(
   db: DrizzleDb,
-  input: { orgId: string; id: string; from: DepositStatus[]; to: DepositStatus; holdReasons: HoldReason[]; screening: KytScreening; sourceId: string | null; now: Date },
+  input: {
+    orgId: string; id: string; from: DepositStatus[]; to: DepositStatus; holdReasons: HoldReason[]; screening: KytScreening; sourceId: string | null; now: Date;
+    /** Whose money it was read as. If the payer was confirmed meanwhile, this answer is about someone else and is dropped. */
+    readAs: Pick<DepositRow, 'originChain' | 'originAddress'>;
+    /** Only while it carries exactly these holds: a person's decision is about what they saw. */
+    whileHeldFor?: HoldReason[];
+  },
 ): Promise<DepositRow | null> {
   const [row] = await db
     .update(walletDeposits)
     .set({ status: input.to, holdReasons: input.holdReasons, screening: input.screening, sourceId: input.sourceId, updatedAt: input.now })
-    .where(and(eq(walletDeposits.orgId, input.orgId), eq(walletDeposits.id, input.id), inArray(walletDeposits.status, input.from)))
+    .where(and(
+      eq(walletDeposits.orgId, input.orgId),
+      eq(walletDeposits.id, input.id),
+      inArray(walletDeposits.status, input.from),
+      input.readAs.originChain === null ? isNull(walletDeposits.originChain) : eq(walletDeposits.originChain, input.readAs.originChain),
+      input.readAs.originAddress === null ? isNull(walletDeposits.originAddress) : eq(walletDeposits.originAddress, input.readAs.originAddress),
+      input.whileHeldFor ? sql`${walletDeposits.holdReasons} = ${JSON.stringify(input.whileHeldFor)}::jsonb` : undefined,
+    ))
     .returning();
   return row ?? null;
 }
@@ -266,6 +283,23 @@ export async function reattributeDeposit(
     .update(walletDeposits)
     .set({ channel: input.channel, intentId: input.intentId, sourceId: input.sourceId, status: input.status, holdReasons: input.holdReasons, screening: input.screening, firstUse: input.firstUse, updatedAt: input.now })
     .where(and(eq(walletDeposits.orgId, input.orgId), eq(walletDeposits.id, input.id), eq(walletDeposits.status, 'held')))
+    .returning();
+  return row ?? null;
+}
+
+/**
+ * A held route delivery whose payer on the origin chain is now confirmed:
+ * the origin, the source and the decision are rewritten together. Only while
+ * it is held and still carries the Sui sender it was first read with.
+ */
+export async function confirmDepositOrigin(
+  db: DrizzleDb,
+  input: { orgId: string; id: string; intentId: string; sourceId: string | null; originChain: string; originAddress: string; status: DepositStatus; holdReasons: HoldReason[]; screening: KytScreening; firstUse: boolean; now: Date },
+): Promise<DepositRow | null> {
+  const [row] = await db
+    .update(walletDeposits)
+    .set({ channel: 'swap', intentId: input.intentId, sourceId: input.sourceId, originChain: input.originChain, originAddress: input.originAddress, status: input.status, holdReasons: input.holdReasons, screening: input.screening, firstUse: input.firstUse, updatedAt: input.now })
+    .where(and(eq(walletDeposits.orgId, input.orgId), eq(walletDeposits.id, input.id), eq(walletDeposits.status, 'held'), eq(walletDeposits.originChain, 'SUI')))
     .returning();
   return row ?? null;
 }
@@ -318,10 +352,115 @@ export async function intentUsdcTotals(db: DrizzleDb, input: { orgId: string; in
   return { clearedMinor, heldMinor, count };
 }
 
+/** A top-up's USDC from Sui transactions other than this one, held or cleared (a blocked one counts for nothing). */
+export async function intentUsdcFromOtherTransactions(db: DrizzleDb, input: { orgId: string; intentId: string; usdcType: string; suiDigest: string }): Promise<bigint> {
+  const [row] = await db
+    .select({ total: sql<string>`coalesce(sum(${walletDeposits.amountMinor}), 0)::text` })
+    .from(walletDeposits)
+    .where(and(
+      eq(walletDeposits.orgId, input.orgId),
+      eq(walletDeposits.intentId, input.intentId),
+      eq(walletDeposits.coinType, input.usdcType),
+      inArray(walletDeposits.status, ['held', 'cleared']),
+      sql`${walletDeposits.suiDigest} <> ${input.suiDigest}`,
+    ));
+  return BigInt(row?.total ?? '0');
+}
+
 /** Whether any deposit (of any coin) was recorded for this top-up. */
+/** A top-up's deposits still held with the payer on the origin chain unconfirmed (they carry the route's Sui sender). */
+export async function unconfirmedRouteDeposits(db: DrizzleDb, orgId: string, intentId: string): Promise<DepositRow[]> {
+  return db.select().from(walletDeposits).where(and(eq(walletDeposits.orgId, orgId), eq(walletDeposits.intentId, intentId), eq(walletDeposits.status, 'held'), eq(walletDeposits.originChain, 'SUI')));
+}
+
 export async function intentHasDeposits(db: DrizzleDb, orgId: string, intentId: string): Promise<boolean> {
   const [row] = await db.select({ id: walletDeposits.id }).from(walletDeposits).where(and(eq(walletDeposits.orgId, orgId), eq(walletDeposits.intentId, intentId))).limit(1);
   return Boolean(row);
+}
+
+// ─── The scheduled re-check (lib/server/funding-recheck.ts) ─────────────────
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+/** Holds that can end without a person. The others wait for one, however often they are looked at. */
+const SELF_ENDING_HOLDS: readonly HoldReason[] = ['origin_unconfirmed', 'not_screened', 'source_unknown', 'source_unverified'];
+
+/** One business's rows in one run, so a wallet sent a thousand tiny deposits never keeps the others waiting. */
+const CHECKS_PER_ORG = 20;
+const CHECKS_PER_RUN = 200;
+
+/** Due again: every run in its first hour, then every half hour for a day, every six hours for a month, and daily after that. */
+function dueAgain(created: AnyColumn, looked: AnyColumn, now: Date) {
+  const ago = (ms: number) => new Date(now.getTime() - ms);
+  return or(
+    lte(looked, ago(DAY)),
+    and(gt(created, ago(30 * DAY)), lte(looked, ago(6 * HOUR))),
+    and(gt(created, ago(DAY)), lte(looked, ago(30 * MINUTE))),
+    and(gt(created, ago(HOUR)), lte(looked, ago(2 * MINUTE))),
+  );
+}
+
+export type DueRow = { id: string; orgId: string; updatedAt: Date };
+
+/** Held deposits, of every business, whose hold may have ended since anyone last looked. Longest unlooked-at first. */
+export async function heldDepositsDueForStaff(db: DrizzleDb, input: { now: Date }): Promise<DueRow[]> {
+  const t = walletDeposits;
+  const ranked = db
+    .select({ id: t.id, orgId: t.orgId, updatedAt: t.updatedAt, place: sql<number>`row_number() over (partition by ${t.orgId} order by ${t.updatedAt})`.as('place') })
+    .from(t)
+    .where(and(
+      eq(t.status, 'held'),
+      or(...SELF_ENDING_HOLDS.map((reason) => sql`${t.holdReasons} @> ${JSON.stringify([reason])}::jsonb`)),
+      dueAgain(t.createdAt, t.updatedAt, input.now),
+    ))
+    .as('ranked');
+  return db.select({ id: ranked.id, orgId: ranked.orgId, updatedAt: ranked.updatedAt }).from(ranked).where(lte(ranked.place, CHECKS_PER_ORG)).orderBy(asc(ranked.updatedAt)).limit(CHECKS_PER_RUN);
+}
+
+/**
+ * Top-ups by this route, of every business, with an address that money may
+ * still come to and nothing arrived. A cancelled one too: it can still be paid.
+ * A top-up outlives its address by a day (openNearDeposit), and is then left.
+ */
+export async function routeIntentsDueForStaff(db: DrizzleDb, input: { provider: string; now: Date }): Promise<DueRow[]> {
+  const t = fundingIntents;
+  const ranked = db
+    .select({ id: t.id, orgId: t.orgId, updatedAt: t.updatedAt, place: sql<number>`row_number() over (partition by ${t.orgId} order by ${t.updatedAt})`.as('place') })
+    .from(t)
+    .where(and(
+      eq(t.provider, input.provider),
+      inArray(t.status, ['awaiting_funds', 'cancelled']),
+      sql`${t.instructions} -> 'deposit' ->> 'address' is not null`,
+      gt(t.expiresAt, input.now),
+      dueAgain(t.createdAt, t.updatedAt, input.now),
+    ))
+    .as('ranked');
+  return db.select({ id: ranked.id, orgId: ranked.orgId, updatedAt: ranked.updatedAt }).from(ranked).where(lte(ranked.place, CHECKS_PER_ORG)).orderBy(asc(ranked.updatedAt)).limit(CHECKS_PER_RUN);
+}
+
+/** Just after the time a row was read with: the database keeps microseconds, a Date does not. */
+const justAfter = (at: Date) => new Date(at.getTime() + 1);
+
+/** Take a held deposit for this run. False when another run, or the button, got to it first. */
+export async function claimDepositCheck(db: DrizzleDb, row: DueRow, now: Date): Promise<boolean> {
+  const taken = await db
+    .update(walletDeposits)
+    .set({ updatedAt: now })
+    .where(and(eq(walletDeposits.orgId, row.orgId), eq(walletDeposits.id, row.id), eq(walletDeposits.status, 'held'), lt(walletDeposits.updatedAt, justAfter(row.updatedAt))))
+    .returning({ id: walletDeposits.id });
+  return taken.length > 0;
+}
+
+/** Take a top-up for this run, the same way. */
+export async function claimIntentCheck(db: DrizzleDb, row: DueRow, now: Date): Promise<boolean> {
+  const taken = await db
+    .update(fundingIntents)
+    .set({ updatedAt: now })
+    .where(and(eq(fundingIntents.orgId, row.orgId), eq(fundingIntents.id, row.id), inArray(fundingIntents.status, ['awaiting_funds', 'cancelled']), lt(fundingIntents.updatedAt, justAfter(row.updatedAt))))
+    .returning({ id: fundingIntents.id });
+  return taken.length > 0;
 }
 
 // ─── The deposit watcher's place in each wallet's history ──────────────────
@@ -374,4 +513,219 @@ export async function providerEventSeen(db: DrizzleDb, provider: string, eventId
 export async function recordProviderEvent(db: DrizzleDb, row: typeof fundingProviderEvents.$inferInsert): Promise<boolean> {
   const inserted = await db.insert(fundingProviderEvents).values(row).onConflictDoNothing().returning({ id: fundingProviderEvents.eventId });
   return inserted.length > 0;
+}
+
+// ─── The receiving account (0089) ───────────────────────────────────────────
+
+export async function getReceivingAccount(db: DrizzleDb, orgId: string): Promise<ReceivingAccountRow | null> {
+  const [row] = await db.select().from(receivingAccounts).where(eq(receivingAccounts.orgId, orgId)).limit(1);
+  return row ?? null;
+}
+
+/**
+ * Store the business's receiving account, once. Opening it again with the
+ * same passkey only refreshes the addresses; a row for another account is
+ * never overwritten.
+ */
+export async function saveReceivingAccount(db: DrizzleDb, row: typeof receivingAccounts.$inferInsert, now: Date): Promise<ReceivingAccountRow> {
+  const [inserted] = await db.insert(receivingAccounts).values(row).onConflictDoNothing().returning();
+  if (inserted) return inserted;
+  const [updated] = await db
+    .update(receivingAccounts)
+    .set({ addresses: row.addresses, updatedAt: now })
+    .where(and(eq(receivingAccounts.orgId, row.orgId), eq(receivingAccounts.accountId, row.accountId)))
+    .returning();
+  if (!updated) throw new Error('the receiving account could not be stored');
+  return updated;
+}
+
+/** Every key Splash has a record of for this account, oldest first, removed ones included. */
+export async function listReceivingKeys(db: DrizzleDb, orgId: string, accountId: string): Promise<ReceivingKeyRow[]> {
+  return db.select().from(receivingAccountKeys)
+    .where(and(eq(receivingAccountKeys.orgId, orgId), eq(receivingAccountKeys.accountId, accountId)))
+    .orderBy(asc(receivingAccountKeys.createdAt), asc(receivingAccountKeys.id));
+}
+
+/** Insert a key record, once: the same key on the same account is never recorded twice. */
+export async function insertReceivingKey(db: DrizzleDb, row: typeof receivingAccountKeys.$inferInsert): Promise<ReceivingKeyRow | null> {
+  const [inserted] = await db.insert(receivingAccountKeys).values(row).onConflictDoNothing().returning();
+  return inserted ?? null;
+}
+
+/**
+ * Change a key record, only if it is still in the state the caller read
+ * (status, and whether a change was pending). Two owners acting at once do
+ * not both win.
+ */
+export async function patchReceivingKey(
+  db: DrizzleDb,
+  orgId: string,
+  id: string,
+  expect: { status: string; /** The change read: its preparedAt, or null for none. */ preparedAt?: string | null; /** No change sent. */ unsent?: true },
+  patch: Partial<typeof receivingAccountKeys.$inferInsert>,
+  now: Date,
+): Promise<ReceivingKeyRow | null> {
+  const conditions = [eq(receivingAccountKeys.orgId, orgId), eq(receivingAccountKeys.id, id), eq(receivingAccountKeys.status, expect.status)];
+  if (expect.preparedAt === null) conditions.push(sql`(${receivingAccountKeys.change} IS NULL OR ${receivingAccountKeys.change} = 'null'::jsonb OR ${receivingAccountKeys.change}->>'preparedAt' IS NULL)`);
+  else if (typeof expect.preparedAt === 'string') conditions.push(sql`${receivingAccountKeys.change}->>'preparedAt' = ${expect.preparedAt}`);
+  if (expect.unsent) conditions.push(sql`(${receivingAccountKeys.change} IS NULL OR ${receivingAccountKeys.change}->>'sentAt' IS NULL)`);
+  const [row] = await db.update(receivingAccountKeys)
+    .set({ ...patch, updatedAt: now })
+    .where(and(...conditions))
+    .returning();
+  return row ?? null;
+}
+
+/**
+ * Hold the account's one key change for this key until `until`. Taken only
+ * when free, already this key's, or past its time. False: another change is
+ * in flight.
+ */
+export async function claimKeyChange(db: DrizzleDb, orgId: string, keyId: string, until: Date, now: Date): Promise<boolean> {
+  const rows = await db.update(receivingAccounts)
+    .set({ keyChangeKeyId: keyId, keyChangeUntil: until, updatedAt: now })
+    .where(and(eq(receivingAccounts.orgId, orgId), sql`(${receivingAccounts.keyChangeKeyId} IS NULL OR ${receivingAccounts.keyChangeKeyId} = ${keyId} OR ${receivingAccounts.keyChangeUntil} < ${now.toISOString()})`))
+    .returning({ id: receivingAccounts.id });
+  return rows.length > 0;
+}
+
+/** Let go of the account's key change, if this key holds it. */
+export async function releaseKeyChange(db: DrizzleDb, orgId: string, keyId: string, now: Date): Promise<void> {
+  await db.update(receivingAccounts)
+    .set({ keyChangeKeyId: null, keyChangeUntil: null, updatedAt: now })
+    .where(and(eq(receivingAccounts.orgId, orgId), eq(receivingAccounts.keyChangeKeyId, keyId)));
+}
+
+/** Save a move on an intent only if none was saved: the first message stands. */
+export async function saveMoveOnce(db: DrizzleDb, orgId: string, id: string, patch: Partial<typeof fundingIntents.$inferInsert>): Promise<IntentRow | null> {
+  const [row] = await db.update(fundingIntents).set({ ...patch, updatedAt: new Date() })
+    .where(and(eq(fundingIntents.orgId, orgId), eq(fundingIntents.id, id), sql`(${fundingIntents.instructions} IS NULL OR ${fundingIntents.instructions}->'move' IS NULL)`))
+    .returning();
+  return row ?? null;
+}
+
+/**
+ * The people behind these keys: name, title, whether they are an owner of
+ * this business now (role admin), and whether the passkey behind the key is
+ * still their working one (not revoked).
+ */
+export async function receivingKeyPeople(db: DrizzleDb, orgId: string, userIds: string[], credentialIds: string[]) {
+  const people = userIds.length === 0 ? [] : await db
+    .select({ id: users.id, name: users.name, role: memberships.role, title: memberships.title })
+    .from(users)
+    .leftJoin(memberships, and(eq(memberships.userId, users.id), eq(memberships.orgId, orgId)))
+    .where(inArray(users.id, userIds));
+  const credentials = credentialIds.length === 0 ? [] : await db
+    .select({ id: passkeyCredentials.id, revokedAt: passkeyCredentials.revokedAt })
+    .from(passkeyCredentials)
+    .where(inArray(passkeyCredentials.id, credentialIds));
+  return {
+    people: new Map(people.map((p) => [p.id, { name: p.name, title: p.title, owner: p.role === 'admin', member: p.role !== null }])),
+    revoked: new Set(credentials.filter((c) => c.revokedAt !== null).map((c) => c.id)),
+  };
+}
+
+/** Is this person an owner of this business now? */
+export async function isBusinessOwner(db: DrizzleDb, orgId: string, userId: string): Promise<boolean> {
+  const [row] = await db.select({ role: memberships.role }).from(memberships)
+    .where(and(eq(memberships.orgId, orgId), eq(memberships.userId, userId))).limit(1);
+  return row?.role === 'admin';
+}
+
+/**
+ * This business's moves that name any of these origin transactions and still
+ * hold them. A move lets go of its transactions only if it ended without ever
+ * being sent to the route, or the route returned the coin. One that was sent
+ * keeps them for good: the coin has left the receiving account, and naming
+ * the same transaction again would put its sender's name on other money.
+ */
+export async function liveIntentsNamingArrival(db: DrizzleDb, orgId: string, txIds: string[]): Promise<IntentRow[]> {
+  if (txIds.length === 0) return [];
+  const list = sql.join(txIds.map((t) => sql`${t}`), sql`, `);
+  const rows = await db
+    .select()
+    .from(fundingIntents)
+    .where(and(eq(fundingIntents.orgId, orgId), sql`(${fundingIntents.quote} -> 'detail' -> 'originTxIds') ?| ARRAY[${list}]::text[]`));
+  return rows.filter((r) => !originClaimReleased(r));
+}
+
+/**
+ * Whether a top-up or move has let go of the origin transactions it named:
+ * only one that ended without ever being sent to the route, or whose coin
+ * the route returned. One that was sent, or a top-up the route delivered,
+ * keeps them for good.
+ */
+export function originClaimReleased(row: IntentRow): boolean {
+  const ended = row.status === 'failed' || row.status === 'expired' || row.status === 'cancelled';
+  if (!ended) return false;
+  const move = ((row.instructions as { move?: { sentAt?: string | null; approvedAt?: string | null; refunded?: boolean } } | null)?.move ?? null);
+  const sent = Boolean(move?.sentAt || move?.approvedAt);
+  return !(sent && move?.refunded !== true);
+}
+
+// ─── One origin transfer counts once (0097) ───────────────────────────────
+
+export type OriginTransferClaim = { ok: true } | { ok: false; heldBy: { orgId: string; intentId: string } };
+
+class OriginTransferTaken extends Error {
+  readonly heldBy: { orgId: string; intentId: string };
+  constructor(heldBy: { orgId: string; intentId: string }) {
+    super('that origin transfer already counts for another top-up');
+    this.heldBy = heldBy;
+  }
+}
+
+/**
+ * Claim each transfer on the origin chain (chain, transaction hash, log
+ * index) for this top-up or move, all or none, in one database transaction.
+ * The primary key makes it hold under a race. Claiming again for the same
+ * top-up is a no-op. A transfer another top-up or move holds is refused,
+ * whichever business it is, unless that one has let go of it
+ * (originClaimReleased), when it passes to this one.
+ */
+export async function claimOriginTransfers(
+  db: DrizzleDb,
+  input: { orgId: string; intentId: string; chain: string; transfers: Array<{ txHash: string; logIndex: number }>; now: Date },
+): Promise<OriginTransferClaim> {
+  const seen = new Set<string>();
+  const keys = input.transfers.filter((t) => {
+    const k = `${t.txHash}#${t.logIndex}`;
+    if (seen.has(k) || !t.txHash || !Number.isInteger(t.logIndex)) return false;
+    seen.add(k);
+    return true;
+  });
+  if (keys.length === 0) return { ok: true };
+  try {
+    await db.transaction(async (tx) => {
+      for (const k of keys) {
+        const at = and(eq(fundingOriginTransfers.chain, input.chain), eq(fundingOriginTransfers.txHash, k.txHash), eq(fundingOriginTransfers.logIndex, k.logIndex));
+        const [inserted] = await tx.insert(fundingOriginTransfers)
+          .values({ chain: input.chain, txHash: k.txHash, logIndex: k.logIndex, orgId: input.orgId, intentId: input.intentId, claimedAt: input.now })
+          .onConflictDoNothing()
+          .returning();
+        if (inserted) continue;
+        const [held] = await tx.select().from(fundingOriginTransfers).where(at).limit(1);
+        if (!held) throw new Error('the origin transfer could not be stored');
+        if (held.intentId === input.intentId && held.orgId === input.orgId) continue;
+        const [holder] = await tx.select().from(fundingIntents).where(eq(fundingIntents.id, held.intentId)).limit(1);
+        if (holder && originClaimReleased(holder)) {
+          const [moved] = await tx.update(fundingOriginTransfers)
+            .set({ orgId: input.orgId, intentId: input.intentId, claimedAt: input.now })
+            .where(and(at, eq(fundingOriginTransfers.intentId, held.intentId)))
+            .returning();
+          if (moved) continue;
+        }
+        throw new OriginTransferTaken({ orgId: held.orgId, intentId: held.intentId });
+      }
+    });
+  } catch (error) {
+    if (error instanceof OriginTransferTaken) return { ok: false, heldBy: error.heldBy };
+    throw error;
+  }
+  return { ok: true };
+}
+
+/** The origin transfers this top-up or move holds. */
+export async function originTransfersOf(db: DrizzleDb, orgId: string, intentId: string) {
+  return db.select().from(fundingOriginTransfers).where(and(eq(fundingOriginTransfers.orgId, orgId), eq(fundingOriginTransfers.intentId, intentId))).orderBy(asc(fundingOriginTransfers.txHash), asc(fundingOriginTransfers.logIndex));
 }

@@ -8,6 +8,7 @@
  * (move/splash_core/sources/business_account.move, payment_intent.move,
  * audit_anchor.move), and nothing else:
  *
+ *   submitApplicationTx        business_account::submit_application  founder (opens the account)
  *   nominateWalletTx           business_account::nominate_wallet     founder
  *   registerWalletTx           business_account::register_wallet     the new multisig
  *   rotateWalletTx             business_account::rotate_wallet       the current wallet
@@ -75,6 +76,8 @@ export class V2BuildError extends Error {
 export const V2_KIND = Object.freeze({ SPLASH_BUSINESS: 0, WALLET: 1, EXCHANGE: 2, CROSS_CHAIN: 3, BANK_PAYOUT: 4 });
 /** splash_core::payment_intent::MAX_INTENT_LIFETIME_MS, 30 days (D11). */
 export const MAX_INTENT_LIFETIME_MS = 2_592_000_000n;
+/** splash_core::audit_anchor::MAX_BLOB_ID_BYTES (B3): the longest Walrus blob id `audit_anchor::anchor` takes, in bytes. */
+export const MAX_WALRUS_BLOB_ID_BYTES = 64;
 
 const fn = (chain: V2Chain, target: string) => `${normalizeSuiAddress(chain.corePackageId)}::${target}`;
 
@@ -113,6 +116,38 @@ export const applySponsoredGas = applyGas;
 
 async function build(tx: Transaction): Promise<Uint8Array> {
   return tx.build();
+}
+
+/**
+ * The only two shapes an account application may carry. Anyone can read both
+ * fields next to the business's wallet address, so neither may name the
+ * company: the first is a salted commitment (lib/evidence/commitment.ts), the
+ * second a random reference that means something only in Splash's database.
+ */
+export const REGISTRATION_REF = /^splash-registration:[0-9a-f]{64}$/;
+export const KYB_REF = /^splash-ref:[0-9a-f]{32}$/;
+
+/**
+ * The business opens its account on Sui: `business_account::submit_application`
+ * (ssm_number, kyb_cid, clock), which shares a new BusinessAccount whose
+ * `owner` is the SENDER. Sender: the founder's own passkey address, so the
+ * founder, and nobody at Splash, owns the account from its first moment.
+ * Sponsored like every wallet transaction. Anything but the two shapes above
+ * is refused here, a real registration number first of all.
+ */
+export function submitApplicationTx(
+  chain: Pick<V2Chain, 'corePackageId'>,
+  input: { founder: string; registrationRef: string; kybRef: string; gas: SponsoredGas },
+): Promise<Uint8Array> {
+  if (!REGISTRATION_REF.test(input.registrationRef)) throw new V2BuildError('the company reference must be a salted commitment, never the registration number', 'bad_application');
+  if (!KYB_REF.test(input.kybRef)) throw new V2BuildError('the business check reference must be a random reference', 'bad_application');
+  const tx = new Transaction();
+  tx.moveCall({
+    target: fn(chain as V2Chain, 'business_account::submit_application'),
+    arguments: [tx.pure.string(input.registrationRef), tx.pure.string(input.kybRef), tx.object.clock()],
+  });
+  applyGas(tx, input.founder, input.gas);
+  return build(tx);
 }
 
 /**
@@ -417,6 +452,66 @@ export function payOpenIntentFromWalletTx(
     arguments: [receipt, tx.pure.vector('u8', Array.from(p.contentHash)), tx.pure.vector('u8', Array.from(p.walrusBlobId)), clock],
   });
   applyGas(tx, p.wallet, p.gas);
+  return build(tx);
+}
+
+/** A kept coin sold for USDC on its DeepBook pool, from the business wallet. */
+export type HeldConversionTx = {
+  wallet: string;
+  /** DeepBook v3's package (Mysten's SDK `mainnetPackageIds.DEEPBOOK_PACKAGE_ID`). */
+  deepbookPackageId: string;
+  /** The pool, shared, with its initial shared version read from the chain. */
+  pool: SharedRef;
+  baseType: string;
+  quoteType: string;
+  deepType: string;
+  amountInMinor: bigint;
+  /** The minimum the owner accepted: the swap reverts below it. */
+  minOutMinor: bigint;
+  gas: SponsoredGas;
+};
+
+const U64_MAX = 18_446_744_073_709_551_615n;
+
+/**
+ * Sell a kept coin for USDC on DeepBook (Sky, 20 Dec 2026), signed by the
+ * wallet's quorum, gas paid by the sponsor. Nine commands, each fixed
+ * (lib/wallet/wallet-tx-describe.ts reads them back strictly):
+ *
+ *   balance::redeem_funds<Base>         exactly the amount, from the wallet's address balance
+ *   coin::from_balance<Base>            the coin sold
+ *   coin::zero<DEEP>                    no DEEP: DeepBook takes its fee in the coin sold
+ *   pool::swap_exact_base_for_quote     the pinned pool; reverts below min_quote_out
+ *   coin::into_balance + send_funds     whatever is unsold, back to the wallet
+ *   coin::into_balance + send_funds     the USDC bought, to the wallet
+ *   coin::destroy_zero<DEEP>            the fee coin comes back empty, or the transaction fails
+ *
+ * No coin object leaves the transaction except into the wallet's own address
+ * balance, and nothing is transferred to anyone else.
+ */
+export function heldConversionTx(p: HeldConversionTx): Promise<Uint8Array> {
+  if (p.amountInMinor <= 0n || p.amountInMinor > U64_MAX) throw new V2BuildError('the amount to convert must be above zero', 'bad_amount');
+  if (p.minOutMinor <= 0n || p.minOutMinor > U64_MAX) throw new V2BuildError('a conversion needs a minimum above zero', 'bad_minimum');
+  const B = normalizeStructTag(p.baseType);
+  const Q = normalizeStructTag(p.quoteType);
+  const D = normalizeStructTag(p.deepType);
+  if (B === Q || B === D || Q === D) throw new V2BuildError('a conversion sells one coin for another', 'bad_conversion');
+  const wallet = normalizeSuiAddress(p.wallet);
+  const tx = new Transaction();
+  const [sold] = tx.moveCall({ target: '0x2::balance::redeem_funds', typeArguments: [B], arguments: [tx.withdrawal({ amount: p.amountInMinor, type: B })] });
+  const [coinIn] = tx.moveCall({ target: '0x2::coin::from_balance', typeArguments: [B], arguments: [sold] });
+  const [noDeep] = tx.moveCall({ target: '0x2::coin::zero', typeArguments: [D], arguments: [] });
+  const [unsold, bought, deepBack] = tx.moveCall({
+    target: `${normalizeSuiAddress(p.deepbookPackageId)}::pool::swap_exact_base_for_quote`,
+    typeArguments: [B, Q],
+    arguments: [shared(tx, p.pool, true), coinIn, noDeep, tx.pure.u64(p.minOutMinor), tx.object.clock()],
+  });
+  const [unsoldBalance] = tx.moveCall({ target: '0x2::coin::into_balance', typeArguments: [B], arguments: [unsold] });
+  tx.moveCall({ target: '0x2::balance::send_funds', typeArguments: [B], arguments: [unsoldBalance, tx.pure.address(wallet)] });
+  const [boughtBalance] = tx.moveCall({ target: '0x2::coin::into_balance', typeArguments: [Q], arguments: [bought] });
+  tx.moveCall({ target: '0x2::balance::send_funds', typeArguments: [Q], arguments: [boughtBalance, tx.pure.address(wallet)] });
+  tx.moveCall({ target: '0x2::coin::destroy_zero', typeArguments: [D], arguments: [deepBack] });
+  applyGas(tx, wallet, p.gas);
   return build(tx);
 }
 

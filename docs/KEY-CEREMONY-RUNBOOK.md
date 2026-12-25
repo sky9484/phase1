@@ -145,8 +145,10 @@ The code as committed supports A and C unchanged. B is a follow-up.
 
 - A Sui CLI that can reach a **gRPC-capable** fullnode on the network you publish to.
   The public JSON-RPC is retired (v1.76.0 line). The testnet publish in
-  `move/splash_core/Published.toml` was built with toolchain 1.77.2; use that CLI,
-  or publish from the deploy server.
+  `move/splash_core/Published.toml` is the pre-v2 one, built with toolchain
+  1.77.2. The v2 packages build and test only on Sui CLI `mainnet-v1.82.3`
+  (1.77.2 fails every v2 Move test); use that CLI, as
+  `docs/MAINNET-CHECKLIST.md` requires, or publish from the deploy server.
 - The three signer addresses for the 2-of-3 multisig (spec §10.1). **Open decision:**
   the third signer is not chosen. You + Sebastian + who? Each signer generates their own key on their own
   machine. Nobody types anybody else's seed.
@@ -257,10 +259,12 @@ and record ids for:
   Duplicates abort. Manage it afterwards with
   `scripts/set-compliance-config.mjs --allow-pool <id>` / `--disallow-pool <id>`;
   the last remaining venue cannot be removed — halt with the pause switch instead;
-`peg_monitor::init_peg_state` (`AdminCap`, clock `0x6`) → `PegState`. It fails
+`peg_monitor::init_peg_state` (`AdminCap`, the publisher's one `PegTicket`, clock `0x6`) → the one `PegState`. It fails
   `assert_pegged` until the first real `update_peg`;
 `business_account::submit_application` (`ssm_number`, `kyb_cid`, clock `0x6`)
-  → shared `BusinessAccount`, then `verify_business` (`AdminCap`, the account,
+  → shared `BusinessAccount`. Open it from the app, never by hand: both fields
+  are public beside the wallet address, and the app writes references there in
+  place of the registration number (`docs/commitments.md`). Then `verify_business` (`AdminCap`, the account,
   the address `Registry`, `risk_score`). The `Registry` comes after the
   account: verification enters a registered business wallet in it, so a
   payment to that wallet from another business is a free Splash-business

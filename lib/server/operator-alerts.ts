@@ -59,6 +59,60 @@ export type OperatorAlert =
       severity: 'critical';
       objectId: string;
       reason: string;
+    }
+  | {
+      /** A top-up's deposit is held for a person to review (lib/server/wallet-funding.ts):
+       *  the route delivered less than its quote promised (`delivery_short`), or the
+       *  top-up is above FUNDING_SOF_REVIEW_THRESHOLD_USDC (`funds_review`), or
+       *  screening asked for a closer look (`screening_review`). Someone decides it on
+       *  the staff console, Held money (lib/server/deposit-review.ts). The
+       *  business's declaration of where the money is from travels with it. Nothing
+       *  is credited until a person decides. */
+      kind: 'funding_deposit_review';
+      severity: 'warning';
+      orgId: string;
+      depositId: string;
+      intentId: string | null;
+      reasons: string[];
+      amountMinor: string;
+      promisedMinMinor: string | null;
+      thresholdMinor: string | null;
+      originChain: string | null;
+      declaration: { sourceOfFunds: string | null; note: string | null; declaredAt: string | null } | null;
+    }
+  | {
+      /** A payout to a supplier on BNB Chain needs a person (lib/server/bsc-payouts.ts): the delivery
+       *  read on BNB Chain is not the payout (`delivery_mismatch`), the route has not delivered by
+       *  Splash's deadline (`delayed`), it refunded and the refund is not yet seen in the business's
+       *  Sui wallet (`refund_unseen`), or a screening before sending was not a clear answer
+       *  (`screening_hold`). Nothing is marked paid until Splash reads the delivery itself. */
+      kind: 'bsc_payout_review';
+      severity: 'warning' | 'critical';
+      orgId: string;
+      payoutId: string;
+      intentId: string;
+      reason: 'delivery_mismatch' | 'delayed' | 'refund_unseen' | 'screening_hold';
+      detail: string;
+      suiDigest: string | null;
+      deliveryTxHash: string | null;
+    }
+  | {
+      /** The upgrade wrapper was made immutable: splash_core can never be
+       *  upgraded again. Its pending announcements were withdrawn from owners'
+       *  view; a person retires the upgrade watch (audit 21 Dec 2026). */
+      kind: 'governance_wrapper_immutable';
+      severity: 'warning';
+      objectId: string;
+      reason: string;
+    }
+  | {
+      /** Who can use the staff console changed, or someone used the shared login (lib/server/staff-accounts.ts).
+       *  Sent so the others see it. Ids only: names and addresses are on the Staff page. */
+      kind: 'staff_access_changed';
+      severity: 'warning';
+      what: 'asked' | 'added' | 'approved' | 'declined' | 'link_sent' | 'removed' | 'shared_login_used';
+      staffId: string | null;
+      by: string | null;
     };
 
 export type OperatorAlertSink = (alert: OperatorAlert) => Promise<void>;

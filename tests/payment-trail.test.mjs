@@ -64,7 +64,7 @@ function sealing(over = {}) {
     ...over.seal,
   };
   const store = over.store ?? (async (ciphertext) => (stored.push(ciphertext), { blobId: `blob${stored.length}`, mode: 'live' }));
-  return { plains, stored, seal, store, sealer: makeRecordSealer({ seal, store, env: { NODE_ENV: 'test' } }) };
+  return { plains, stored, seal, store, sealer: makeRecordSealer({ keep: async () => {}, seal, store, env: { NODE_ENV: 'test' } }) };
 }
 
 async function world() {
@@ -131,7 +131,7 @@ test('with BOTH switches off the sealed record still holds who started the payme
   await setBusinessNameSharing(t.db, { orgId: 'acme', actorUserId: 'u-founder', share: false, now: () => new Date() });
   await setOwnNameSharing(t.db, { orgId: 'acme', actorUserId: 'u-staff', userId: 'u-staff', share: false, now: () => new Date() });
   const s = sealing();
-  const d = t.deps({ paymentRecord: makePaymentRecorder({ seal: s.seal, store: s.store, env: { NODE_ENV: 'test' } }) });
+  const d = t.deps({ paymentRecord: makePaymentRecorder({ keep: async () => {}, seal: s.seal, store: s.store, env: { NODE_ENV: 'test' } }) });
   const paid = await t.confirmedPayment(d);
   assert.equal(paid.ok, true, JSON.stringify(paid));
   // What the exchange was told: the company, no person.
@@ -292,9 +292,24 @@ test('a record that cannot be sealed never stops the decision: it waits, unseale
   assert.equal((await sealPendingDecisions({ db: t.db, seal: up.sealer, now: () => new Date() })).sealed, 0, 'sealed once');
   await assert.rejects(() => t.db.update(schema.paymentTrailEvents).set({ walrusBlobId: 'ff' }).where(eq(schema.paymentTrailEvents.id, row.id)), appendOnly);
   // Fail closed in production.
-  const demo = makeRecordSealer({ seal: { encrypt: async () => ({ ciphertext: 'ct', policy: { policyId: 'DEMO', mode: 'demo' } }) }, store: async () => ({ blobId: 'DEMO_blob', mode: 'demo' }), env: { NODE_ENV: 'production' } });
+  const demo = makeRecordSealer({ keep: async () => {}, seal: { encrypt: async () => ({ ciphertext: 'ct', policy: { policyId: 'DEMO', mode: 'demo' } }) }, store: async () => ({ blobId: 'DEMO_blob', mode: 'demo' }), env: { NODE_ENV: 'production' } });
   assert.deepEqual(await demo('{}'), { ok: false });
   await t.w.client.close();
+});
+
+// B3 (pre-audit, 13 Nov 2026): audit_anchor::anchor refuses a Walrus blob id
+// over 64 bytes (E_BLOB_TOO_LONG). The record's blob id is anchored as its
+// UTF-8 bytes, so a store that hands back a longer one makes no bundle.
+test('a sealed record whose blob id is longer than the chain anchors (64 bytes) is a refusal, not a bundle', async () => {
+  const at = sealing({ store: async () => ({ blobId: 'b'.repeat(64), mode: 'live' }) });
+  const ok = await at.sealer('{"a":1}', 'acme');
+  assert.equal(ok.ok, true);
+  assert.equal(ok.blobId, 'b'.repeat(64));
+  const over = sealing({ store: async () => ({ blobId: 'b'.repeat(65), mode: 'live' }) });
+  assert.deepEqual(await over.sealer('{"a":1}', 'acme'), { ok: false });
+  // Bytes, not characters: 22 three-byte characters are 66 bytes.
+  const wide = sealing({ store: async () => ({ blobId: '€'.repeat(22), mode: 'live' }) });
+  assert.deepEqual(await wide.sealer('{"a":1}', 'acme'), { ok: false });
 });
 
 test('the hook that records a decision is wired into signing, the asks and the live context', () => {

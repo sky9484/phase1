@@ -1,5 +1,41 @@
 # Splash Protocol — Security Audit & Monitoring Report
 
+> **Status, 14 Nov 2026, as of `main` at `cbb96a6a`.** The mainnet scope is
+> v2: `move/splash_core`, `move/splash_spend` and `move/splash_upgrade_delay`.
+> Their sources last changed on 25 Oct 2026 (`splash_core`, `408d04e6`) and
+> 24 Oct 2026 (`splash_spend`, `ed3fc12b`; `splash_upgrade_delay`,
+> `2b2f8f66`). On Sui CLI `mainnet-v1.82.3` they pass 613, 308 and 74 Move
+> tests, 995 in all. `splash_custody` and `splash_meter` are retired from the
+> mainnet path (v2, D11). Neither has been published as its own package, to
+> mainnet or to testnet: the repository records no package id for either, and
+> none of the testnet runs under `experiments/` uses them. CI still builds and
+> tests both.
+>
+> The executive summary below and the `## Findings` section (C-01 to C-03,
+> H-01 to H-06, M-01 to M-08, L-01 to L-06, I-01 to I-04, dated 2026-05-29)
+> describe the May scaffold under `move/sources/`, which no longer exists.
+> Their "Open" statuses are history; the 2026-07-13 re-audit records the
+> rewrites. All of that is kept for the record.
+>
+> The dated passes from July and August are of two kinds. S-01 to S-12, the
+> M-01 to M-09 rows that reuse the May IDs, and the A-11/A-12 ruling and build
+> describe the pre-v2 Move code: the `move/sources/` package and the packages
+> later split out of it, `splash_custody` and `splash_meter` among them (M-05
+> and M-06 are app-side fixes made in the same pass). A-01 to A-19 come from
+> the 2026-08-13 adversarial pass, which its own heading calls the
+> application tier: most of them are about the TypeScript server, its routes
+> and its keys as they stood then, not about a Move package. Each row keeps the
+> status it was last given. The A rows still marked Open (A-12 to A-16, A-19)
+> are app or operations issues that may still apply today; they have not been
+> re-checked against v2 in this note, and retiring the old packages does not
+> close them.
+>
+> v2's own review notes are in the sections headed "v2 Phase 1" (the Move
+> packages, 24 Oct 2026), "v2 Phase 2" and "v2 Phase 3"; the design and its
+> reviews are in `docs/v2/phase1-move-design.md`. The independent review is
+> planned with HackenProof (audit and penetration testing). Scope and dates
+> are not agreed, nothing is signed, and it has not started.
+
 **Scope**: All Move modules under `move/sources/` (8 modules)
 **Methodology**: OtterSec-style review — capability access control, resource handling, integer arithmetic, authorization, event traceability, upgrade & pause posture, Move-specific patterns (hot-potato, abilities, UID hygiene).
 **Audit date**: 2026-05-29
@@ -1590,7 +1626,9 @@ under the four-gate decision below.
    `recipient`, `beneficiary_ref`, `amount_usd`, `currency`, `corridor`,
    `target_currency` and `fx_rate_usd_local`; `ReceiptV2` (shared) stores
    the counterparties and both amounts; `BusinessAccount` stores the
-   registration number, the KYB pointer and the risk score. Anyone who reads
+   registration number, the KYB pointer and the risk score (since migration
+   0099 the app writes a salted commitment and a random reference in the first
+   two; accounts opened before it keep the real number). Anyone who reads
    the object learns what the event no longer says. The amount and the
    recipient must stay on the intent (`settle` splits the coin by them), but
    the beneficiary reference, the corridor, the target currency and the rate
@@ -1999,7 +2037,7 @@ what follows survived.
 | A-10 | High | `ComplianceConfig.paused` gates `settle_payment`/`settle_batch`, but the live customer path is `payment_intent::confirm_payment_intent`, which imports neither `compliance_config` nor `peg_monitor` — pausing halted batches while transfers kept executing. **Mitigated off-chain** (both routes check `paused`); the chain-side guard needs the republish. | Mitigated |
 | A-11 | High | **Nothing bounds an `AdminCap` call.** `withdraw_fees`, `smart_treasury::withdraw`, `allocate` (whose `operating_minimum` is a caller-supplied `u64` — pass `0`) and `settle_batch` have no amount cap, velocity limit, cooldown or timelock. One PTB signed with the operator key drains the pool, the fees and the treasury. This is the Step Finance shape exactly. | **Mitigated** — `splash_meter` bounds pooled outflow per window with asymmetric limit changes; Phase 6 moved every value-out function off `AdminCap` onto `TreasuryCap` (five functions, enforced by `scripts/check-treasury-cap.mjs`) and gave each business account a 24h ceiling. Not closed: the ceilings are still parameters someone with the right cap can raise, and `allocate`'s caller-supplied floor is unchanged. |
 | A-12 | High | The S-10 cap split is **not in effect at runtime**: `anchorCapObjectId()` fell back to `adminCapId`, `.env.example` shipped the key empty, and `recordBatchSettlementOnSui` passed `SPLASH_ADMIN_CAP_ID` directly. The hot key is still the money authority until the ceremony runs. | **Open** — the fallback is gone (an unset `SPLASH_ANCHOR_CAP_ID` now stops the peg refresh rather than borrowing the money key), and Phase 6 removed the reason it mattered most by moving value out of `AdminCap` entirely. The batch PTB this row described (`recordBatchSettlementOnSui`, which took the anchor cap and a tenant's payout delegation) was removed in v2 Phase 3 with the v1 custody payout run; batch payouts are now paid from the business's own wallet and signed by its owners (`docs/v2/phase3-batch.md`), so no batch path uses a Splash-held cap. Still open for the peg refresh until the republish and the ceremony actually run. |
-| A-13 | High | Seal enforces no per-tenant policy: one global allowlist object, and the operator key decrypts every blob ever sealed. Seal also falls open to a hardcoded AES key while Walrus publishes for real. `/api/audit/[intentId]` has no ownership check. | **Open**, in part. `/api/audit/[intentId]` now reads only the session org's transfer and receipt (`app/api/audit/[intentId]/route.ts:14-17, 58-62`, commit `50542610`). The stand-in AES key is used only outside `NODE_ENV=production`, or when `USE_MOCK_APIS` or `NEXT_PUBLIC_DEMO_MODE` is true (`lib/server/seal.ts:36-38, 186-203`; `lib/server/runtime-mode.ts:5-9, 27-29`); a production deployment with neither gets live Seal or a refusal. Still open: every seal id derives from one global policy object (`lib/server/seal.ts:132`), and live decryption signs with the operator key (`lib/server/seal.ts:160`). |
+| A-13 | High | Seal enforces no per-tenant policy: one global allowlist object, and the operator key decrypts every blob ever sealed. Seal also falls open to a hardcoded AES key while Walrus publishes for real. `/api/audit/[intentId]` has no ownership check. | **Open**, in part. `/api/audit/[intentId]` now reads only the session org's transfer and receipt (`app/api/audit/[intentId]/route.ts:14-17, 58-62`, commit `50542610`). The stand-in AES key is used only outside `NODE_ENV=production`, or when `USE_MOCK_APIS` or `NEXT_PUBLIC_DEMO_MODE` is true (`lib/server/seal.ts:36-38, 186-203`; `lib/server/runtime-mode.ts:5-9, 27-29`); a production deployment with neither gets live Seal or a refusal. `/api/seal/access` answers for the session's own business only (`lib/server/seal-access.ts`). Still open: every seal id derives from one global policy object (`lib/server/seal.ts:132`), and live decryption signs with the operator key (`lib/server/seal.ts:160`). |
 | A-14 | Medium | Batch rows are USD micro-units passed as SUI MIST on a `SettlementPool<SUI>`. $100 becomes 100,000,000 MIST = 0.1 SUI. Recipients are underpaid and the on-chain minimum is effectively disabled on that path. Correct for 6-decimal USDC; wrong for the 9-decimal SUI pool. Needs a product decision on what the SUI pool represents. | **Open** |
 | A-15 | Medium | No beneficiary screening on either payout path — Elliptic is referenced but is a stub, and the compliance engine is wired only to the 0xWal proposal route. Batch pays unscreened, caller-supplied raw Sui addresses. | **Open**. The USDC wallet lane now screens: a wallet address is checked against a sanctions list when it is saved (`app/api/recipients/route.ts:92-116`, `lib/server/wallet-screening.ts`), and a send is refused unless the stored verdict is CLEAR or an admin's attestation (`lib/server/stablecoin-send.ts:141-142`). The batch path still pays unscreened addresses. |
 | A-16 | Medium | Operator-signed PTBs are never serialized and never `setGasPayment` — concurrent `after()` callbacks sign different transactions over the same owned gas coins. Best case a spurious FAILED transfer; worst case the operator's whole coin set locks for an epoch. | **Open** |
@@ -2788,7 +2826,8 @@ Design: `docs/v2/phase3-team-roles.md` ("Names sent to exchanges, the network on
   before then is counted as skipped, not invented. The sealed records hold the name and title as stored (they are encrypted evidence);
   the user id is always in them.
 - **Names in evidence records are only as private as the key policy.** Sebastian: A-13 above (one operator key can decrypt every
-  sealed blob) applies to every name now inside an evidence record. Nothing is stored or anchored in plain text with a name.
+  sealed blob) applies to every name now inside an evidence record. Nothing is stored or anchored in plain text with a name. Each record's key id is kept in `sealed_records` (migration 0100), saved
+  where every record is sealed: if it cannot be saved, there is no record and no payment. Records sealed before 0100 have no row.
   Not covered: the decision records are sealed and stored on Walrus, but only the payment's own record is anchored on Sui (in the
   payment transaction). Anchoring each decision record needs an operator-sent `audit_anchor::anchor_audit_hash` per decision or per
   day (an existing AnchorCap function, no Move change), which is not built. If a payment falls back from a staff rule to the

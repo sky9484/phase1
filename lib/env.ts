@@ -180,6 +180,8 @@ export const envSchema = z.object({
    *  are saved unscreened, and reach mainnet only through a named admin's
    *  attestation (lib/server/wallet-screening.ts). */
   CHAINALYSIS_SANCTIONS_API_KEY: opt(str.min(8)),
+  /** The free sanctions-list check: Splash's own copy of OFAC's SDN list (lib/compliance/kyt.ts). Off unless true. */
+  OFAC_SANCTIONS_LIST_ENABLED: flag('false'),
   /** Mainnet fullnode (gRPC-web) for the stablecoin lane, which is mainnet-only
    *  while the rest of the app may run on testnet — so it cannot share
    *  SUI_RPC_URL. Unset: Mysten's public mainnet fullnode. */
@@ -295,6 +297,9 @@ export const envSchema = z.object({
   /* Walrus. lib/server/walrus.ts. Mocked when USE_MOCK_APIS or unset. */
   WALRUS_PUBLISHER_URL: url,
   WALRUS_AGGREGATOR_URL: url,
+  /* Pre-audit C1: how long settlement evidence is bought for (1-53 epochs; 53, the default, is about two years on Mainnet), and who holds the Blob object a renewal extends (unset: the publisher's own wallet keeps it). */
+  WALRUS_STORE_EPOCHS: opt(z.coerce.number().int().min(1).max(53)),
+  WALRUS_BLOB_OWNER: suiAddress,
 
   /* Storage and data directory. */
   DATABASE_URL: opt(str.regex(/^postgres(ql)?:\/\//, 'must be a postgres:// or postgresql:// URL')),
@@ -334,6 +339,9 @@ export const envSchema = z.object({
   ADMIN_SESSION_SECRET: optional,
   ADMIN_EMAIL: opt(str.email()),
   ADMIN_PASSWORD: optional,
+  /* `on` brings the shared staff login back after the first two people have their own
+     (lib/server/staff-accounts.ts). Only for the day nobody can sign in. */
+  ADMIN_SHARED_LOGIN: optional,
   SPLASH_TOTP_SECRET: optional,
   KILLED_ENTITY_DOMAINS: optional,
   CRON_SECRET: optional,
@@ -426,6 +434,44 @@ export const envSchema = z.object({
   FUNDING_CCTP_BASE_ENABLED: flag('false'),
   FUNDING_CCTP_ARBITRUM_ENABLED: flag('false'),
   FUNDING_CCTP_SOLANA_ENABLED: flag('false'),
+  /** Other coins by NEAR Intents 1Click (lib/server/funding-near.ts): off unless true.
+   *  In production the route refuses without the partner key. */
+  FUNDING_NEAR_INTENTS_ENABLED: flag('false'),
+  NEAR_INTENTS_API_KEY: optional,
+  NEAR_INTENTS_API_URL: httpsUrl,
+  /** Emails that may open the developer page /dev/confidential-check, comma-separated. Blank: nobody. Production answers 404 whatever is here. */
+  CONFIDENTIAL_CHECK_ALLOWED_EMAILS: optional,
+  /** Where the paying wallet of such a top-up is read (lib/server/funding-near-origin.ts). Public nodes when unset. */
+  TRON_API_URL: httpsUrl,
+  TRONGRID_API_KEY: optional,
+  SOLANA_RPC_URL: httpsUrl,
+  /** Arbitrum's and Robinhood Chain's nodes; each chain's own public node when unset (lib/funding/near-origins.ts). Set a paid provider at volume. */
+  ARBITRUM_RPC_URL: httpsUrl,
+  ROBINHOOD_CHAIN_RPC_URL: httpsUrl,
+  /** BNB Chain (BSC, chain id 56) as a NEAR Intents origin: USDT, USDC and BNB. Off unless true, and only with
+   *  FUNDING_NEAR_INTENTS_ENABLED; offered once the route's token list confirms its asset ids (lib/server/funding-near.ts). */
+  FUNDING_NEAR_BSC_ENABLED: flag('false'),
+  /** BNB Chain's node; its public dataseed node when unset (lib/funding/near-origins.ts). Set a paid provider at volume. */
+  BSC_RPC_URL: httpsUrl,
+  /** How many blocks deep a BNB Chain payment must be, as well as at or below the node's finalized block, before its payer is read. */
+  BSC_CONFIRMATIONS: int(15, 1),
+  /** Ethereum (chain id 1) as a NEAR Intents origin: ETH only. Off unless true, and only with FUNDING_NEAR_INTENTS_ENABLED;
+   *  offered once the route's token list confirms its asset id. Its node is ETHEREUM_RPC_URL, below. */
+  FUNDING_NEAR_ETHEREUM_ENABLED: flag('false'),
+  /** Blocks deep, beside the node's finalized block, which on Ethereum comes later (about 15 minutes). */
+  ETHEREUM_CONFIRMATIONS: int(32, 1),
+  /** The same for Arbitrum One (chain id 42161) and Robinhood Chain (4663): blocks deep, beside the node's finalized block. */
+  ARBITRUM_CONFIRMATIONS: int(20, 1),
+  ROBINHOOD_CHAIN_CONFIRMATIONS: int(20, 1),
+  /** NEAR Intents top-ups (lib/server/wallet-funding.ts): one above this many USDC is held for a person to review,
+   *  with the business's source-of-funds declaration. Blank: no hold for size. No default: Sky sets the number. */
+  FUNDING_SOF_REVIEW_THRESHOLD_USDC: opt(str.regex(/^\d{1,12}(\.\d{1,6})?$/, 'must be an amount in USDC, up to six decimals')),
+  /** The business's own receiving account at NEAR Intents (lib/server/funding-receiving.ts). Off unless true. */
+  FUNDING_RECEIVING_ACCOUNT_ENABLED: flag('false'),
+  NEAR_RPC_URL: httpsUrl,
+  /** Splash's NEAR gas account (lib/server/near-relay.ts): a function-call key for intents.near / execute_intents only. Both unset = adding or removing passkeys is off. */
+  NEAR_RELAYER_ACCOUNT_ID: optional,
+  NEAR_RELAYER_PRIVATE_KEY: optional,
   FUNDING_PROVIDER_STRIPE_ENABLED: flag('true'),
   FUNDING_PROVIDER_AIRWALLEX_ENABLED: flag('true'),
 
@@ -445,6 +491,14 @@ export const envSchema = z.object({
   TRANSFI_WEBHOOK_SECRET: optional,
   BRIDGE_API_KEY: optional,
   BRIDGE_WEBHOOK_SECRET: optional,
+  /** Transak (lib/funding/transak.ts): buy USDC on Sui by card, bank or local method in
+   *  Transak's widget. Off unless true. Outside production it uses Transak staging; in
+   *  production, Transak production, which also needs both base URLs below. */
+  FUNDING_PROVIDER_TRANSAK_ENABLED: flag('false'),
+  TRANSAK_API_KEY: optional,
+  TRANSAK_API_SECRET: optional,
+  TRANSAK_API_BASE_URL: httpsUrl,
+  TRANSAK_GATEWAY_BASE_URL: httpsUrl,
   /** The sandbox partners' webhook secret, outside production only: random, at
    *  least 32 characters, and only read when FUNDING_SANDBOX_WEBHOOKS_ENABLED
    *  is true. There is no fallback secret. */
@@ -456,6 +510,7 @@ export const envSchema = z.object({
   FUNDING_PROVIDER_STRIPE_SUI_SENDERS: optional,
   FUNDING_PROVIDER_TRANSFI_SUI_SENDERS: optional,
   FUNDING_PROVIDER_BRIDGE_SUI_SENDERS: optional,
+  FUNDING_PROVIDER_TRANSAK_SUI_SENDERS: optional,
   /** The HMAC key for bank-account fingerprints (random, at least 32
    *  characters); without it no bank account can be added. The previous
    *  keys (comma-separated) are still matched after a rotation. */
@@ -497,6 +552,12 @@ export const envSchema = z.object({
   PAYOUT_PARTNER_PDAX_ENABLED: flag('true'),
   PAYOUT_PARTNER_DURIANPAY_ENABLED: flag('true'),
   PAYOUT_PARTNER_CCTP_WALLET_ENABLED: flag('true'),
+  /** Paying a supplier on BNB Chain (chain id 56) through NEAR Intents 1Click (lib/payouts/near-bsc.ts,
+   *  lib/server/bsc-payouts.ts). Off unless true. In production it refuses without NEAR_INTENTS_API_KEY. */
+  PAYOUT_NEAR_BSC_ENABLED: flag('false'),
+  /** How long such a payout's price stands, in minutes: Splash's own deadline, after which nothing is sent and
+   *  the payout is priced again. 5 to 1440; default 1440 (a day, the longest a signing request stays open). */
+  PAYOUT_NEAR_BSC_QUOTE_WINDOW_MINUTES: int(1440, 5),
   HATA_API_KEY: optional,
   HATA_WEBHOOK_SECRET: optional,
   FIUU_MERCHANT_ID: optional,
@@ -870,6 +931,12 @@ export function parseEnv(raw: NodeJS.ProcessEnv): Env {
   }
   if (mode === 'production' && result.success) {
     issues.push(...productionIssues(result.data));
+  }
+  /* Audit 21 Dec 2026 (L-2): the testnet default is for development. A
+     production host names its network, so one missing setting cannot point
+     a mainnet deployment at testnet objects. */
+  if (mode === 'production' && !raw.SUI_NETWORK?.trim()) {
+    issues.push({ key: 'SUI_NETWORK', message: 'must be set explicitly in production (testnet or mainnet); the testnet default is for development only' });
   }
   if (issues.length) throw new EnvValidationError(issues, mode);
   return result.data as Env;

@@ -58,7 +58,7 @@ new build refuses to install or start on the old runtime and environment.
    |---|---|
    | `CUSTOMER_SESSION_SECRET` | ≥32 random chars: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` |
    | `ADMIN_SESSION_SECRET` | Separate from the customer secret |
-   | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Staff console. The startup check only refuses the `.env.example` demo password, but staff sign-in is refused in production unless both are set (with `ADMIN_SESSION_SECRET`), and without it nobody can grant the first membership |
+   | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Staff console. The startup check only refuses the `.env.example` demo password, but staff sign-in is refused in production unless both are set (with `ADMIN_SESSION_SECRET`), and without it nobody can grant the first membership. This is the shared login: it adds the first two people under Staff in the console, and stops working once both have a password. Their links are emailed, so `EMAIL_TRANSPORT` must work first. If nobody can sign in one day, set `ADMIN_SHARED_LOGIN=on`, add a person, and remove it again |
    | `CRON_SECRET` | Every `/api/cron/*` route refuses callers without `Authorization: Bearer $CRON_SECRET` |
    | `DATABASE_URL` | The managed Postgres cluster |
    | `SPLASH_PACKAGE_ID` | The published Move package |
@@ -219,6 +219,13 @@ new build refuses to install or start on the old runtime and environment.
    cancels the withdrawal when the request lapsed, and records or frees a
    partner test deposit. It answers 502 without a database, without
    `SPLASH_CORE_ORIGINAL_PACKAGE_ID`, or when a row could not be settled.
+   Schedule `https://<domain>/api/cron/held-deposits` every five minutes: it
+   follows NEAR Intents top-ups whose page was closed, and looks again at held
+   deposits whose hold can end by itself (the payer was not final on its chain
+   yet, screening gave no answer, or the sending wallet was proven later).
+   Holds for a person stay. It moves no money and is safe to call twice. It
+   answers 502 without a database or when a row could not be checked. Without
+   it, that money stays held until someone presses "Check again".
    Schedule `https://<domain>/api/cron/cross-chain` every ten minutes (v2
    §4.7): it asks Circle's attestation service again for every burned CCTP
    payment, and reports a payment burned but not minted six hours after its

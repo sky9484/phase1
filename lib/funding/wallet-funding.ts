@@ -29,6 +29,7 @@
  * (`spendableAfterHolds`). A sanctions hit BLOCKS it for good.
  */
 
+import { normalizeTronAddress } from './tron.ts';
 import { createHash, createHmac } from 'node:crypto';
 
 import { fromBase58, normalizeSuiAddress } from '@mysten/sui/utils';
@@ -54,10 +55,12 @@ export type IntentStatus = 'awaiting_funds' | 'provider_pending' | 'arriving' | 
 export type DepositStatus = 'held' | 'cleared' | 'blocked';
 
 /** The assets that may arrive. Only USDC is spent; the other two are converted (D6). */
-export type ArrivalAsset = 'USDC' | 'USDT' | 'USDSUI';
+/** USDT and USDsui are converted to USDC; the Sui-issued coins in sui-stablecoins.ts are kept as they are. */
+export type ArrivalAsset = 'USDC' | 'USDT' | 'USDSUI' | 'SUI_USDE' | 'FDUSD' | 'USDB' | 'AUSD';
 
 /** Chains a funding wallet can live on: Sui, or a CCTP V2 / swap source chain. */
-export type SourceChain = 'SUI' | 'SOLANA' | 'EVM';
+export type SourceChain = 'SUI' | 'SOLANA' | 'EVM' | 'TRON';
+export const SOURCE_CHAINS: readonly SourceChain[] = ['SUI', 'SOLANA', 'EVM', 'TRON'];
 
 export type HoldReason =
   | 'source_unknown'
@@ -66,18 +69,31 @@ export type HoldReason =
   | 'payer_mismatch'
   | 'origin_unconfirmed'
   | 'mint_unattributable'
+  | 'delivery_short'
+  | 'funds_review'
   | 'not_screened'
-  | 'screening_review';
+  | 'screening_review'
+  | 'review_refused';
+
+/**
+ * The holds a person at Splash may end, on the staff console's Held money page.
+ * Every other hold ends only with a fact: a proven wallet, a confirmed payer, a
+ * screening answer. No person can put those aside.
+ */
+export const PERSON_HOLDS: readonly HoldReason[] = ['delivery_short', 'funds_review', 'screening_review'];
 
 export const HOLD_REASON_TEXT: Record<HoldReason, string> = {
   source_unknown: 'We could not tell which of your funding sources sent this.',
   source_unverified: 'It came from a funding source your business has not verified yet.',
   first_use_failed: 'The first payment from this source did not match your business.',
   payer_mismatch: 'The payer the provider reported is not the source this top-up named.',
-  origin_unconfirmed: 'It came through a swap route, and which wallet sent it on the other chain is not confirmed yet.',
+  origin_unconfirmed: 'It came through a swap route, and which wallet sent it on the other chain is not confirmed yet. Splash keeps checking by itself.',
   mint_unattributable: 'It arrived with a CCTP mint that could not be matched to one transfer to this wallet, so who sent it is not confirmed.',
-  not_screened: 'It has not been screened yet. It is screened again when you ask.',
-  screening_review: 'Screening asked for a closer look before it can be used.',
+  delivery_short: 'Under review: less arrived than the route promised for this top-up. A person checks it before it can be used.',
+  funds_review: 'Under review: this top-up is above the size a person checks by hand, with your statement of where the money is from.',
+  not_screened: 'It has not been screened yet. Splash tries again by itself, or you can check now.',
+  screening_review: 'Under review: screening asked for a closer look. A person checks it before it can be used.',
+  review_refused: 'Splash checked this money and did not release it. Contact support if you have a question.',
 };
 
 // ─── State machines: no status ever goes backwards ─────────────────────────
@@ -152,6 +168,16 @@ export function decideDeposit(input: {
    * recipient): the USDC cannot be the sender's own on the sender's word.
    */
   mintUnattributable?: boolean;
+  /**
+   * True when a route delivered less USDC than its quote promised as the
+   * least (the amount sent less the quoted fee). Never credited short: held
+   * for a person to review.
+   */
+  deliveryShort?: boolean;
+  /** True when the top-up is above the source-of-funds review threshold (FUNDING_SOF_REVIEW_THRESHOLD_USDC). */
+  fundsReview?: boolean;
+  /** True when a person at Splash looked at it and refused it (lib/server/deposit-review.ts). Only a person ends that. */
+  reviewRefused?: boolean;
 }): { status: DepositStatus; reasons: HoldReason[] } {
   if (input.screening.verdict === 'BLOCK') return { status: 'blocked', reasons: [] };
   const reasons: HoldReason[] = [];
@@ -163,8 +189,11 @@ export function decideDeposit(input: {
   if (input.payerMatches === false) reasons.push('payer_mismatch');
   if (input.originConfirmed === false) reasons.push('origin_unconfirmed');
   if (input.mintUnattributable === true) reasons.push('mint_unattributable');
+  if (input.deliveryShort === true) reasons.push('delivery_short');
+  if (input.fundsReview === true) reasons.push('funds_review');
   if (input.screening.verdict === null) reasons.push('not_screened');
   if (input.screening.verdict === 'REVIEW') reasons.push('screening_review');
+  if (input.reviewRefused === true) reasons.push('review_refused');
   return { status: reasons.length ? 'held' : 'cleared', reasons };
 }
 
@@ -274,7 +303,8 @@ export function cardIdentity(input: { provider: string; providerFingerprint: str
 
 /**
  * A wallet address in the one form Splash compares: Sui 0x + 64 lowercase
- * hex; an EVM address lowercased; a Solana address as base58 of 32 bytes.
+ * hex; an EVM address lowercased; a Tron address in base58 with a good
+ * checksum; a Solana address as base58 of 32 bytes.
  */
 export function normalizeSourceAddress(chain: SourceChain, address: string): string {
   const raw = address.trim();
@@ -285,6 +315,13 @@ export function normalizeSourceAddress(chain: SourceChain, address: string): str
   if (chain === 'EVM') {
     if (!/^0x[0-9a-fA-F]{40}$/.test(raw)) throw new FundingSourceError('An EVM address is 0x and 40 hex digits.');
     return raw.toLowerCase();
+  }
+  if (chain === 'TRON') {
+    try {
+      return normalizeTronAddress(raw);
+    } catch {
+      throw new FundingSourceError('That is not a Tron address.');
+    }
   }
   let bytes: Uint8Array;
   try {
@@ -323,7 +360,7 @@ export function walletProofMessage(input: { business: string; chain: SourceChain
 
 /** Which chains' wallet signatures Splash can verify today. */
 export function walletProofSupported(chain: SourceChain): boolean {
-  return chain === 'SUI' || chain === 'SOLANA';
+  return SOURCE_CHAINS.includes(chain);
 }
 
 // ─── Amounts ────────────────────────────────────────────────────────────────

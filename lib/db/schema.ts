@@ -105,7 +105,9 @@ export const organizations = pgTable('organizations', {
    *  lifecycle above stays the single authority on what may move money. */
   intent: text('intent'),
   /** Wallet spec §2.3 — the org's on-chain BusinessAccount object id. Null
-   *  until the AdminCap-gated business_account::verify_business has run. */
+   *  until the founder opens the account with their passkey (submit_application,
+   *  lib/server/business-account-opening.ts); set once, never replaced. Whether
+   *  Splash has marked it verified is read from the chain (is_verified), not here. */
   suiBusinessAccountId: text('sui_business_account_id'),
   /**
    * The business's choice (owners only; migration 0084): may a person's name go to an exchange in the details of a payment they
@@ -265,8 +267,9 @@ export const memberships = pgTable('memberships', {
 export const passkeyCredentials = pgTable('passkey_credentials', {
   id: text('id').primaryKey(),
   userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
-  /** WebAuthn credential id, base64url. Returned on every assertion, so it is
-   *  how an incoming signature is matched to a stored key. */
+  /** What enrolment sends to name the passkey: its Sui address, one to one with
+   *  its key. NOT the browser's own passkey id, so never pass it to WebAuthn's
+   *  allowCredentials: the browser would find no passkey (lib/auth/ask-passkey.ts). */
   credentialId: text('credential_id').notNull(),
   /** 33-byte compressed secp256r1 point, base64. Captured at creation because
    *  the authenticator will never send it again. */
@@ -1475,6 +1478,27 @@ export const walletSigningRequests = pgTable('wallet_signing_requests', {
 ]);
 
 /**
+ * What stands for the company on its BusinessAccount (migration 0099). The
+ * account shows two references anyone can read; this row is how Splash proves
+ * which company they mean. One per business. The salt and the number are never
+ * shown, logged or put on chain.
+ */
+export const businessAccountReferences = pgTable('business_account_references', {
+  orgId: text('org_id').primaryKey().references(() => organizations.id),
+  registrationNumber: text('registration_number').notNull(),
+  /** Splash's own KYB record: `kyb-case:<id>` or `org:<id>`. */
+  kybRecord: text('kyb_record').notNull(),
+  salt: text('salt').notNull(),
+  /** What the account's `ssm_number` field carries. */
+  registrationRef: text('registration_ref').notNull(),
+  /** What the account's `kyb_cid` field carries: random. */
+  kybRef: text('kyb_ref').notNull(),
+  ...timestamps,
+}, (table) => [
+  uniqueIndex('business_account_references_kyb_ref_unique').on(table.kybRef),
+]);
+
+/**
  * Who must sign a request, with what key and weight, and the partial
  * signature while the request is open. `signature` is cleared when the
  * request closes; `signature_sha256` stays as evidence.
@@ -1621,6 +1645,54 @@ export const walletAuthorityEvents = pgTable('wallet_authority_events', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   index('wallet_authority_events_org_idx').on(table.orgId, table.createdAt),
+  index('wallet_authority_events_ref_idx').on(table.ref).where(sql`${table.action} in ('deposit_review_released', 'deposit_review_refused')`),
+]);
+
+/**
+ * One staff login per person (migration 0102, lib/server/staff-accounts.ts).
+ * Holds a hash of the password and of an unused link's token, never either one.
+ */
+export const staffAccounts = pgTable('staff_accounts', {
+  id: text('id').primaryKey(),
+  /** Trimmed and lower case. */
+  email: text('email').notNull(),
+  name: text('name').notNull(),
+  /** compliance | operations */
+  role: text('role').notNull(),
+  /** requested | invited | active | declined | removed */
+  status: text('status').notNull(),
+  /** Added by the shared login while the first people were set up, so with no second approval. */
+  bySharedLogin: boolean('by_shared_login').notNull().default(false),
+  /** `staff:<id>`, or `operator:shared-login`. */
+  requestedBy: text('requested_by').notNull(),
+  requestedAt: timestamp('requested_at', { withTimezone: true }).notNull(),
+  approvedBy: text('approved_by'),
+  approvedAt: timestamp('approved_at', { withTimezone: true }),
+  passwordHash: text('password_hash'),
+  /** Raised when the password changes or the person is removed: sessions made before end. */
+  sessionVersion: integer('session_version').notNull().default(1),
+  linkTokenHash: text('link_token_hash'),
+  linkExpiresAt: timestamp('link_expires_at', { withTimezone: true }),
+  activatedAt: timestamp('activated_at', { withTimezone: true }),
+  endedBy: text('ended_by'),
+  endedAt: timestamp('ended_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  uniqueIndex('staff_accounts_email_unique').on(table.email).where(sql`${table.status} in ('requested', 'invited', 'active')`),
+  uniqueIndex('staff_accounts_link_unique').on(table.linkTokenHash).where(sql`${table.linkTokenHash} is not null`),
+]);
+
+/** Who added, approved or removed whom. Added to, never changed. */
+export const staffEvents = pgTable('staff_events', {
+  id: text('id').primaryKey(),
+  seq: bigserial('seq', { mode: 'number' }).notNull(),
+  actor: text('actor').notNull(),
+  action: text('action').notNull(),
+  staffId: text('staff_id').references(() => staffAccounts.id),
+  detail: jsonb('detail').notNull().default({}),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+}, (table) => [
+  index('staff_events_action_idx').on(table.action, table.seq),
 ]);
 
 /**
@@ -1886,6 +1958,8 @@ export const fundingIntents = pgTable('funding_intents', {
   transferRef: text('transfer_ref'),
   arrivedDepositId: text('arrived_deposit_id'),
   failure: text('failure'),
+  /** Where the money is from, as the business declared it when the top-up was made (lib/funding/declaration.ts). */
+  declaration: jsonb('declaration'),
   createdBy: text('created_by').notNull(),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   ...timestamps,
@@ -1896,13 +1970,76 @@ export const fundingIntents = pgTable('funding_intents', {
 ]);
 
 /** Money that arrived in the business wallet, as the chain recorded it. */
+/**
+ * A business's receiving account at NEAR Intents (0089): its own account
+ * there, controlled by one person's passkey, with permanent addresses on
+ * other chains. Splash stores the passkey's PUBLIC key and the addresses.
+ * It holds no key that can move what is in the account, and no session or
+ * refresh token for it: every move is signed on the owner's device.
+ *
+ * One per business. The account id is derived from the public key
+ * (lib/funding/intents-account.ts), so the row cannot name an account the
+ * stored key does not control.
+ */
+export const receivingAccounts = pgTable('receiving_accounts', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => organizations.id),
+  /** "0x" + 40 hex: the account at NEAR Intents. */
+  accountId: text('account_id').notNull(),
+  /** The passkey that controls it. Revoking the passkey does not close the account: only that passkey can ever move what is in it. */
+  credentialId: text('credential_id').notNull().references(() => passkeyCredentials.id),
+  /** The passkey's public key (33-byte compressed P-256, base64), as it was when the account was opened. */
+  publicKey: text('public_key').notNull(),
+  rpId: text('rp_id').notNull(),
+  /** [{ chain, chainLabel, address, coins }]: the permanent addresses, as the route gave them and Splash checked them. */
+  addresses: jsonb('addresses').notNull().default(sql`'[]'::jsonb`),
+  openedBy: text('opened_by').notNull().references(() => users.id),
+  /** The one key change in flight on this account (migration 0090), and until when it holds. */
+  keyChangeKeyId: text('key_change_key_id'),
+  keyChangeUntil: timestamp('key_change_until', { withTimezone: true }),
+  ...timestamps,
+}, (table) => [
+  uniqueIndex('receiving_accounts_org_unique').on(table.orgId),
+  uniqueIndex('receiving_accounts_account_unique').on(table.accountId),
+]);
+
+/**
+ * The passkeys that can move money out of a receiving account (migration
+ * 0090). Every key on the account can move the money alone; the contract,
+ * not this table, says which keys are on it.
+ */
+export const receivingAccountKeys = pgTable('receiving_account_keys', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => organizations.id),
+  accountId: text('account_id').notNull(),
+  userId: text('user_id').notNull().references(() => users.id),
+  credentialId: text('credential_id').notNull().references(() => passkeyCredentials.id),
+  /** 33-byte compressed P-256, base64, as Splash stores passkeys. */
+  publicKey: text('public_key').notNull(),
+  /** "p256:…", as NEAR Intents writes the key. */
+  keyText: text('key_text').notNull(),
+  /** requested (asked for, not on the account), active (on it), removed (taken off it, or a request withdrawn). */
+  status: text('status').notNull(),
+  /** The change being signed or sent: { action, payload, approverKeyId, approverUserId, preparedAt, sentAt?, txHash?, failure? }. */
+  change: jsonb('change'),
+  requestedAt: timestamp('requested_at', { withTimezone: true }),
+  addedAt: timestamp('added_at', { withTimezone: true }),
+  addedBy: text('added_by').references(() => users.id),
+  removedAt: timestamp('removed_at', { withTimezone: true }),
+  removedBy: text('removed_by').references(() => users.id),
+  ...timestamps,
+}, (table) => [
+  uniqueIndex('receiving_account_keys_key_unique').on(table.accountId, table.keyText),
+  index('receiving_account_keys_org_idx').on(table.orgId),
+]);
+
 export const walletDeposits = pgTable('wallet_deposits', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => organizations.id),
   walletAddress: text('wallet_address').notNull(),
   suiDigest: text('sui_digest').notNull(),
   coinType: text('coin_type').notNull(),
-  /** USDC | USDT | USDSUI */
+  /** USDC | USDT | USDSUI, or a Sui-issued coin kept as it is (lib/funding/sui-stablecoins.ts) */
   asset: text('asset').notNull(),
   amountMinor: bigint('amount_minor', { mode: 'bigint' }).notNull(),
   channel: text('channel').notNull(),
@@ -1971,6 +2108,30 @@ export const fundingProviderEvents = pgTable('funding_provider_events', {
   receivedAt: timestamp('received_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   primaryKey({ columns: [table.provider, table.eventId] }),
+]);
+
+/**
+ * Each transfer on a NEAR Intents origin chain counts for one top-up or move
+ * at most (migration 0097; BSC build spec 4.2 rule 7). The key is the chain,
+ * the transaction hash, and the transfer within it:
+ *   EVM token (Arbitrum, Robinhood Chain, BNB Chain) and Tron TRC-20: the
+ *     position of its Transfer log in the transaction's receipt.
+ *   -1, the whole transaction, where the reader takes one payment per
+ *     transaction: the chain's own coin on an EVM chain, TRX, and Solana
+ *     (SPL and SOL: what the address received in that transaction).
+ * `chain` is Splash's name for it (OriginChain: BSC is chain id 56), and
+ * `tx_hash` is lower case where the chain's hashes are hex.
+ */
+export const fundingOriginTransfers = pgTable('funding_origin_transfers', {
+  chain: text('chain').notNull(),
+  txHash: text('tx_hash').notNull(),
+  logIndex: integer('log_index').notNull(),
+  orgId: text('org_id').notNull().references(() => organizations.id),
+  intentId: text('intent_id').notNull().references(() => fundingIntents.id),
+  claimedAt: timestamp('claimed_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  primaryKey({ columns: [table.chain, table.txHash, table.logIndex] }),
+  index('funding_origin_transfers_intent_idx').on(table.orgId, table.intentId),
 ]);
 
 /* ── Withdrawals to the business's own bank (v2 §4.4, migration 0040) ──── */
@@ -2186,7 +2347,7 @@ export const kytScreenings = pgTable('kyt_screenings', {
   chain: text('chain').notNull(),
   address: text('address').notNull(),
   txRef: text('tx_ref'),
-  /** elliptic | chainalysis_sanctions | sandbox | none */
+  /** elliptic | chainalysis_sanctions | ofac_sdn | sandbox | none */
   provider: text('provider').notNull(),
   /** CLEAR | REVIEW | BLOCK, or null: unscreened. */
   verdict: text('verdict'),
@@ -2442,6 +2603,8 @@ export const treasuryWalletOrders = pgTable('treasury_wallet_orders', {
   inCoinType: text('in_coin_type').notNull(),
   outCoinType: text('out_coin_type').notNull(),
   closedAt: timestamp('closed_at', { withTimezone: true }),
+  /** What the requester ticked before a swap (migration 0094): { version, ids, by, at }. Null on redemptions. */
+  acknowledgements: jsonb('acknowledgements'),
   ...timestamps,
 }, (table) => [
   uniqueIndex('treasury_wallet_orders_org_intent_unique').on(table.orgId, table.intentId),
@@ -2635,6 +2798,30 @@ export const paymentTrailEvents = pgTable('payment_trail_events', {
 ]);
 
 /**
+ * Which key opens which sealed record (migration 0100, lib/server/sealed-records.ts). One row per file written, for a payment or a
+ * decision about one. References only: nothing a record says is here. Added, never changed.
+ */
+export const sealedRecords = pgTable('sealed_records', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => organizations.id),
+  /** payment | decision */
+  subjectKind: text('subject_kind').notNull(),
+  /** The id the record names: a transfer, batch, payout or withdrawal key, or the decision's row. */
+  subjectId: text('subject_id').notNull(),
+  /** sha256 of the plain record (hex), as the payment holds it. */
+  contentHash: text('content_hash').notNull(),
+  /** The Walrus file id (hex of its text), as the payment holds it. */
+  walrusBlobId: text('walrus_blob_id').notNull(),
+  sealPolicyId: text('seal_policy_id').notNull(),
+  /** live | sandbox */
+  mode: text('mode').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  index('sealed_records_org_blob_idx').on(table.orgId, table.walrusBlobId),
+  index('sealed_records_org_subject_idx').on(table.orgId, table.subjectKind, table.subjectId),
+]);
+
+/**
  * The message a staff member read and confirmed before paying an exchange
  * account alone (migration 0077): the exact payload, the exact text it was
  * hashed from, bound to the intent id and the payment. Never rewritten.
@@ -2703,6 +2890,9 @@ export const walletBatches = pgTable('wallet_batches', {
   totalMaxFeeMinor: bigint('total_max_fee_minor', { mode: 'bigint' }).notNull(),
   signingRequestId: text('signing_request_id').references(() => walletSigningRequests.id),
   requestedBy: text('requested_by').notNull(),
+  /** A bank row's declaration, one for the batch (migration 0092). Null when the batch has no bank row. */
+  purposeCode: text('purpose_code'),
+  sourceOfFunds: text('source_of_funds'),
   ...timestamps,
 }, (table) => [
   uniqueIndex('wallet_batches_org_key_unique').on(table.orgId, table.clientKey),
@@ -2728,6 +2918,16 @@ export const walletBatchRows = pgTable('wallet_batch_rows', {
   maxFeeMinor: bigint('max_fee_minor', { mode: 'bigint' }).notNull(),
   feeKind: integer('fee_kind').notNull(),
   reference: text('reference'),
+  /** 'batch': in the owners' one Sui transaction. 'single': its own payment through Transfer's server path, linked by `linkedId` (migration 0092). */
+  rail: text('rail').notNull().default('batch'),
+  /** A single row's own payment: a wallet transfer (wtr_…) or a bank payout. Null until it is made. */
+  linkedId: text('linked_id'),
+  /** Why a single row was not made, in words. */
+  failure: text('failure'),
+  /** A bank row's saved bank account (a payout beneficiary). */
+  beneficiaryId: text('beneficiary_id'),
+  /** A bank row: the least the partner's quote said the supplier receives, in local minor units. */
+  acceptedReceiveMinor: bigint('accepted_receive_minor', { mode: 'bigint' }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   uniqueIndex('wallet_batch_rows_batch_position_unique').on(table.batchId, table.position),
@@ -3038,3 +3238,137 @@ export const approvalNotices = pgTable('approval_notices', {
   uniqueIndex('approval_notices_once').on(table.subjectKind, table.subjectId, table.step, table.userId),
   index('approval_notices_user_idx').on(table.orgId, table.userId, table.createdAt),
 ]);
+
+/**
+ * Splash's copy of the digital-currency addresses on OFAC's SDN list
+ * (migration 0091, lib/server/sanctions-list.ts). Public data, refreshed daily.
+ */
+export const sanctionedAddresses = pgTable('sanctioned_addresses', {
+  /** The address as compared (lib/compliance/ofac-sdn.ts sanctionsKey). */
+  key: text('key').primaryKey(),
+  address: text('address').notNull(),
+  coin: text('coin').notNull(),
+  entryUid: text('entry_uid').notNull(),
+  name: text('name').notNull(),
+  list: text('list').notNull(),
+  publishedOn: text('published_on').notNull(),
+  ...timestamps,
+}, (table) => [index('sanctioned_addresses_list_idx').on(table.list)]);
+
+/** When each sanctions list was last read whole. Stale after 48 hours. */
+export const sanctionsListRefreshes = pgTable('sanctions_list_refreshes', {
+  list: text('list').primaryKey(),
+  publishedOn: text('published_on').notNull(),
+  sha256: text('sha256').notNull(),
+  addressCount: integer('address_count').notNull(),
+  refreshedAt: timestamp('refreshed_at', { withTimezone: true }).notNull(),
+  ...timestamps,
+});
+
+/* ── Paying a supplier on BNB Chain (BSC build spec section 5, migration 0098) ── */
+
+/**
+ * A supplier's address on BNB Chain (chain id 56), lower case. Proven when the
+ * supplier signed Splash's challenge with it (EIP-191 personal_sign,
+ * lib/payouts/near-bsc.ts). A contract is paid only once proven or once an
+ * owner confirmed it is an exchange deposit address.
+ */
+export const bscPayoutRecipients = pgTable('bsc_payout_recipients', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => organizations.id),
+  address: text('address').notNull(),
+  label: text('label').notNull(),
+  /** Who holds the address, for the Travel Rule record. */
+  holderName: text('holder_name').notNull(),
+  country: text('country'),
+  /** What BNB Chain said when it was added: code at the address (eth_getCode). Null when it could not be read. */
+  isContract: boolean('is_contract'),
+  exchangeConfirmedBy: text('exchange_confirmed_by'),
+  exchangeConfirmedAt: timestamp('exchange_confirmed_at', { withTimezone: true }),
+  /** unproven | proven */
+  proofState: text('proof_state').notNull().default('unproven'),
+  proofChallenge: text('proof_challenge'),
+  proofChallengeExpiresAt: timestamp('proof_challenge_expires_at', { withTimezone: true }),
+  proofSignature: text('proof_signature'),
+  provedAt: timestamp('proved_at', { withTimezone: true }),
+  /** active | removed */
+  status: text('status').notNull().default('active'),
+  createdBy: text('created_by').notNull(),
+  ...timestamps,
+}, (table) => [
+  uniqueIndex('bsc_payout_recipients_active_unique').on(table.orgId, table.address).where(sql`${table.status} = 'active'`),
+]);
+
+/**
+ * One payout to a supplier on BNB Chain through NEAR Intents 1Click. Amounts on
+ * BNB Chain (18 decimals) are decimal strings of the token's smallest unit: a
+ * bigint holds only about nine tokens at that scale. The intent id is the
+ * payout's idempotency key for life; a refreshed price keeps it.
+ */
+export const bscPayouts = pgTable('bsc_payouts', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => organizations.id),
+  clientKey: text('client_key').notNull(),
+  requestHash: text('request_hash').notNull(),
+  recipientId: text('recipient_id').notNull().references(() => bscPayoutRecipients.id),
+  supplierAddress: text('supplier_address').notNull(),
+  /** USDT | USDC, on BNB Chain */
+  token: text('token').notNull(),
+  /** The business's own Sui wallet: it sends, and the route refunds to it. */
+  walletAddress: text('wallet_address').notNull(),
+  paymentRef: text('payment_ref').notNull(),
+  intentId: text('intent_id').notNull(),
+  amountMinor: bigint('amount_minor', { mode: 'bigint' }).notNull(),
+  maxFeeMinor: bigint('max_fee_minor', { mode: 'bigint' }).notNull(),
+  /** The quote's deposit address, on Sui. */
+  depositAddress: text('deposit_address').notNull(),
+  amountOutUnits: text('amount_out_units').notNull(),
+  minAmountOutUnits: text('min_amount_out_units').notNull(),
+  /** Splash's own deadline (PAYOUT_NEAR_BSC_QUOTE_WINDOW_MINUTES): nothing is sent after it. */
+  quoteDeadline: timestamp('quote_deadline', { withTimezone: true }).notNull(),
+  /** The route's deadline, which is later than the one asked for. Kept, never enforced in place of Splash's. */
+  routeDeadline: timestamp('route_deadline', { withTimezone: true }).notNull(),
+  quote: jsonb('quote').notNull(),
+  quoteCount: integer('quote_count').notNull().default(1),
+  /** preparing | awaiting_signatures | sent | confirming | paid | under_review | delayed | refunded | held | cancelled */
+  status: text('status').notNull(),
+  signingRequestId: text('signing_request_id'),
+  suiDigest: text('sui_digest'),
+  sentAt: timestamp('sent_at', { withTimezone: true }),
+  routeStatus: text('route_status'),
+  routeCheckedAt: timestamp('route_checked_at', { withTimezone: true }),
+  deliveryTxHash: text('delivery_tx_hash'),
+  deliveredUnits: text('delivered_units'),
+  paidAt: timestamp('paid_at', { withTimezone: true }),
+  reviewReason: text('review_reason'),
+  refundDigest: text('refund_digest'),
+  refundedMinor: bigint('refunded_minor', { mode: 'bigint' }),
+  refundedAt: timestamp('refunded_at', { withTimezone: true }),
+  /** The last alert to ops. What each one said is an `alerted` event. */
+  alertedAt: timestamp('alerted_at', { withTimezone: true }),
+  /** lib/compliance/travel-rule.ts travelRuleSnapshot, written when the payout is prepared. */
+  travelRule: jsonb('travel_rule').notNull(),
+  recordHash: text('record_hash'),
+  recordBlobId: text('record_blob_id'),
+  createdBy: text('created_by').notNull(),
+  ...timestamps,
+}, (table) => [
+  uniqueIndex('bsc_payouts_client_key_unique').on(table.orgId, table.clientKey),
+  uniqueIndex('bsc_payouts_intent_unique').on(table.intentId),
+  uniqueIndex('bsc_payouts_payment_ref_unique').on(table.paymentRef),
+  uniqueIndex('bsc_payouts_deposit_unique').on(table.depositAddress),
+  uniqueIndex('bsc_payouts_sui_digest_unique').on(table.suiDigest).where(sql`${table.suiDigest} is not null`),
+  uniqueIndex('bsc_payouts_delivery_unique').on(table.deliveryTxHash).where(sql`${table.deliveryTxHash} is not null`),
+  index('bsc_payouts_org_idx').on(table.orgId, table.status),
+]);
+
+/** What happened to each BNB Chain payout, in order. Words and references only. */
+export const bscPayoutEvents = pgTable('bsc_payout_events', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  orgId: text('org_id').notNull().references(() => organizations.id),
+  payoutId: text('payout_id').notNull().references(() => bscPayouts.id),
+  actor: text('actor').notNull(),
+  action: text('action').notNull(),
+  detail: jsonb('detail'),
+  at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [index('bsc_payout_events_payout_idx').on(table.orgId, table.payoutId, table.at)]);
